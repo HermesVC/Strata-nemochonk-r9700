@@ -15,6 +15,9 @@ namespace strata::nemochonk {
 
 // Runtime SM capability query (cached per device): true on sm_80+ (Ampere/Ada/Hopper/Blackwell), false on sm_75 (Turing)
 bool nc_device_has_bf16_tc(int dev_id);
+// The grouped MXFP4 tensor-core prefill kernels (64-token expert groups) exist on CUDA sm_80+ only; on HIP the engine must build
+// groups of at most 8 tokens for the CUDA-core kernels, whatever compute capability the device reports.
+bool nc_grouped_mxfp4_tc_supported(int sm_version);
 int  nc_device_sm_version(int dev_id);
 
 // Decode Q8_1 activation image geometry (16-byte aligned: int8 q[K], float d[K/32], float s[K/32])

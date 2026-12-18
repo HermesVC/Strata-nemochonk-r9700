@@ -4,15 +4,96 @@
 // and returning them on reset_state().
 #pragma once
 
+#if !defined(STRATA_USE_HIP)
 #include <cuda.h>
+#endif
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <vector>
 
 namespace strata::nemochonk {
+
+#if defined(STRATA_USE_HIP)
+// HIP (ROCm 6+, Linux and Windows): the same elastic ranges through hipMemAddressReserve / hipMemCreate / hipMemMap /
+// hipMemSetAccess, as the main engine's src/core/vmm.cpp does.  Only where the device reports virtual memory management
+// support; STRATA_HIP_VMM=0 turns it off (then --elastic finds granularity 0 and stays off, as on a CUDA driver without VMM).
+inline bool nc_vmm_api_ok() {
+    static const bool ok = [] {
+        const char* off = std::getenv("STRATA_HIP_VMM");
+        return !(off && std::strcmp(off, "0") == 0);
+    }();
+    return ok;
+}
+
+inline hipMemAllocationProp nc_vmm_prop(int dev_id) {
+    hipMemAllocationProp p{};
+    p.type = hipMemAllocationTypePinned;
+    p.requestedHandleType = hipMemHandleTypeNone;
+    p.location.type = hipMemLocationTypeDevice;
+    p.location.id = dev_id;
+    return p;
+}
+
+inline uint64_t nc_vmm_granularity(int dev_id) {
+    if (!nc_vmm_api_ok()) return 0;
+    int vmm = 0;
+    if (hipDeviceGetAttribute(&vmm, hipDeviceAttributeVirtualMemoryManagementSupported, dev_id) != hipSuccess || !vmm) {
+        (void)hipGetLastError();
+        return 0;
+    }
+    const hipMemAllocationProp prop = nc_vmm_prop(dev_id);
+    size_t g = 0;
+    if (hipMemGetAllocationGranularity(&g, &prop, hipMemAllocationGranularityMinimum) != hipSuccess || g == 0) {
+        (void)hipGetLastError();
+        return 0;
+    }
+    return (uint64_t)g;
+}
+
+inline uint64_t nc_vmm_chunk_new(int dev_id, uint64_t gran) {
+    if (!nc_vmm_api_ok() || gran == 0) return 0;
+    const hipMemAllocationProp prop = nc_vmm_prop(dev_id);
+    hipMemGenericAllocationHandle_t h = nullptr;
+    if (hipMemCreate(&h, (size_t)gran, &prop, 0) != hipSuccess) { (void)hipGetLastError(); return 0; }
+    return (uint64_t)(uintptr_t)h;
+}
+
+inline void nc_vmm_chunk_free(uint64_t h) {
+    if (h != 0 && nc_vmm_api_ok()) (void)hipMemRelease((hipMemGenericAllocationHandle_t)(uintptr_t)h);
+}
+
+inline bool nc_vmm_va_reserve(uint64_t* base, uint64_t bytes) {
+    void* p = nullptr;
+    if (hipMemAddressReserve(&p, (size_t)bytes, 0, nullptr, 0) != hipSuccess) { (void)hipGetLastError(); return false; }
+    *base = (uint64_t)(uintptr_t)p;
+    return true;
+}
+inline void nc_vmm_va_free(uint64_t base, uint64_t bytes) { (void)hipMemAddressFree((void*)(uintptr_t)base, (size_t)bytes); }
+inline bool nc_vmm_map(uint64_t at, uint64_t bytes, uint64_t h) {
+    if (hipMemMap((void*)(uintptr_t)at, (size_t)bytes, 0, (hipMemGenericAllocationHandle_t)(uintptr_t)h, 0) == hipSuccess) return true;
+    (void)hipGetLastError();
+    return false;
+}
+inline bool nc_vmm_unmap(uint64_t at, uint64_t bytes) {
+    if (hipMemUnmap((void*)(uintptr_t)at, (size_t)bytes) == hipSuccess) return true;
+    (void)hipGetLastError();
+    return false;
+}
+inline bool nc_vmm_set_access(int dev_id, uint64_t at, uint64_t bytes) {
+    hipMemAccessDesc d{};
+    d.location.type = hipMemLocationTypeDevice;
+    d.location.id = dev_id;
+    d.flags = hipMemAccessFlagsProtReadWrite;
+    if (hipMemSetAccess((void*)(uintptr_t)at, (size_t)bytes, &d, 1) == hipSuccess) return true;
+    (void)hipGetLastError();
+    return false;
+}
+#else
 
 struct NcVmmApi {
     bool ok = false;
@@ -97,6 +178,27 @@ inline void nc_vmm_chunk_free(uint64_t h) {
     }
 }
 
+inline bool nc_vmm_va_reserve(uint64_t* base, uint64_t bytes) {
+    CUdeviceptr p = 0;
+    if (NcVmmApi::get().reserve(&p, (size_t)bytes, 0, 0, 0) != CUDA_SUCCESS) return false;
+    *base = (uint64_t)p;
+    return true;
+}
+inline void nc_vmm_va_free(uint64_t base, uint64_t bytes) { NcVmmApi::get().free_va((CUdeviceptr)base, (size_t)bytes); }
+inline bool nc_vmm_map(uint64_t at, uint64_t bytes, uint64_t h) {
+    return NcVmmApi::get().map((CUdeviceptr)at, (size_t)bytes, 0, (CUmemGenericAllocationHandle)h, 0) == CUDA_SUCCESS;
+}
+inline bool nc_vmm_unmap(uint64_t at, uint64_t bytes) { return NcVmmApi::get().unmap((CUdeviceptr)at, (size_t)bytes) == CUDA_SUCCESS; }
+inline bool nc_vmm_set_access(int dev_id, uint64_t at, uint64_t bytes) {
+    CUmemAccessDesc d{};
+    d.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    d.location.id = dev_id;
+    d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    return NcVmmApi::get().access((CUdeviceptr)at, (size_t)bytes, &d, 1) == CUDA_SUCCESS;
+}
+inline bool nc_vmm_api_ok() { return NcVmmApi::get().ok; }
+#endif  // STRATA_USE_HIP
+
 class NcVmmRange {
 public:
     NcVmmRange() = default;
@@ -118,24 +220,22 @@ public:
 
     bool reserve(int dev_id, uint64_t bytes) {
         release();
-        const auto& a = NcVmmApi::get();
         const uint64_t g = nc_vmm_granularity(dev_id);
-        if (!a.ok || g == 0 || bytes == 0) return false;
+        if (!nc_vmm_api_ok() || g == 0 || bytes == 0) return false;
         const uint64_t n = (bytes + g - 1) / g;
-        CUdeviceptr p = 0;
-        if (a.reserve(&p, (size_t)(n * g), 0, 0, 0) != CUDA_SUCCESS) return false;
+        uint64_t p = 0;
+        if (!nc_vmm_va_reserve(&p, n * g)) return false;
         dev_id_ = dev_id;
         gran_ = g;
-        base_ = (uint64_t)p;
+        base_ = p;
         h_.assign((size_t)n, 0);
         return true;
     }
 
     void release() {
         if (base_ == 0) return;
-        const auto& a = NcVmmApi::get();
         for (int64_t i = 0; i < chunks(); ++i) nc_vmm_chunk_free(unmap(i));
-        a.free_va((CUdeviceptr)base_, (size_t)((uint64_t)h_.size() * gran_));
+        nc_vmm_va_free(base_, (uint64_t)h_.size() * gran_);
         base_ = 0;
         gran_ = 0;
         dev_id_ = -1;
@@ -157,9 +257,8 @@ public:
 
     uint64_t unmap(int64_t i) {
         if (!mapped(i)) return 0;
-        const auto& a = NcVmmApi::get();
         const uint64_t h = h_[(size_t)i];
-        if (a.unmap((CUdeviceptr)(base_ + (uint64_t)i * gran_), (size_t)gran_) != CUDA_SUCCESS) return 0;
+        if (!nc_vmm_unmap(base_ + (uint64_t)i * gran_, gran_)) return 0;
         h_[(size_t)i] = 0;
         return h;
     }
@@ -189,22 +288,14 @@ public:
 
 private:
     bool map_one(int64_t i, uint64_t h) {
-        const auto& a = NcVmmApi::get();
-        if (a.map((CUdeviceptr)(base_ + (uint64_t)i * gran_), (size_t)gran_, 0, (CUmemGenericAllocationHandle)h, 0) != CUDA_SUCCESS)
-            return false;
+        if (!nc_vmm_map(base_ + (uint64_t)i * gran_, gran_, h)) return false;
         h_[(size_t)i] = h;
         return true;
     }
 
     bool commit_run(int64_t lo, int64_t hi) {
         if (hi <= lo) return true;
-        const auto& a = NcVmmApi::get();
-        CUmemAccessDesc d{};
-        d.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        d.location.id = dev_id_;
-        d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        if (a.access((CUdeviceptr)(base_ + (uint64_t)lo * gran_), (size_t)((uint64_t)(hi - lo) * gran_), &d, 1) == CUDA_SUCCESS)
-            return true;
+        if (nc_vmm_set_access(dev_id_, base_ + (uint64_t)lo * gran_, (uint64_t)(hi - lo) * gran_)) return true;
         for (int64_t c = lo; c < hi; ++c) nc_vmm_chunk_free(unmap(c));
         return false;
     }

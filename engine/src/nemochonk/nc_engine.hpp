@@ -34,6 +34,12 @@ struct NcEngineOpts {
     int promote_thresh = 3;             // dynamic LRU promote threshold during decode (0 = off/static)
     std::string expert_profile = "auto"; // --expert-profile PATH|auto|off: hot-expert preloading profile
     bool shortcut_overlap = true;       // overlap CPU cold experts with GPU mixer + shared + hot experts
+#if defined(STRATA_USE_HIP)
+    bool prefill_experts_gpu = true;    // --prefill-experts gpu|cpu: prompt chunks copy the experts the VRAM cache lacks to a
+#else                                   //   staging area and run them on the GPU, instead of on the CPU (default on HIP)
+    bool prefill_experts_gpu = false;
+#endif
+    int prefill_stage_slots = 320;      // --prefill-stage-slots N: experts the staging area holds (one MoE layer at a time)
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
     std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true

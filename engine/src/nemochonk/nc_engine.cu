@@ -14,6 +14,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <numeric>
 #include <random>
 #include <thread>
@@ -141,6 +142,7 @@ struct MoeLayerWeights {
     // Variable-size contiguous host RAM arena holding experts (MXFP4, K-quant, or S4_K/S3_K/S2_K)
     std::unique_ptr<uint8_t[]> host_arena;
     size_t host_arena_bytes = 0;
+    bool host_registered = false;        // host_arena page-locked (cudaHostRegister) for the prompt staging copies
     std::string ckpt_prefix;
     std::vector<HostExpertSlice> slices; // size 512
     bool pinned_mxfp4_no_host = false;
@@ -275,6 +277,14 @@ struct GpuCtx {
     size_t max_deq_elems = 0;
     size_t max_linear_elems = 0;
     size_t max_linear_io = 0;
+
+    // --prefill-experts gpu: VRAM staging for the experts a prompt chunk routes to but the cache does not hold.  One MoE layer
+    // at a time: the copies of layer l+1 are issued after the host saw layer l+1's router event, which follows layer l's
+    // staged experts on `stream`, so the area is free again by then.
+    uint8_t*    d_stage_pool = nullptr;
+    int         stage_slots = 0;
+    size_t      stage_slot_bytes = 0;
+    cudaEvent_t ev_stage = nullptr;
 
     // Pinned host staging ring for truly non-blocking PCIe H2D LRU promotions on copy_stream
     uint8_t*    h_promo_ring[PROMO_RING] = {};
@@ -435,6 +445,10 @@ struct GpuCtx {
         if (ev_router) { cudaEventDestroy(ev_router); ev_router = nullptr; }
         if (ev_h2d_groups) { cudaEventDestroy(ev_h2d_groups); ev_h2d_groups = nullptr; }
         h2d_groups_pending = false;
+        if (ev_stage) { cudaEventDestroy(ev_stage); ev_stage = nullptr; }
+        d_stage_pool = nullptr;   // freed with `allocs`
+        stage_slots = 0;
+        stage_slot_bytes = 0;
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
         if (copy_stream) { cudaStreamDestroy(copy_stream); copy_stream = nullptr; }
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
@@ -874,6 +888,7 @@ struct NcEngine::Impl {
     std::vector<std::vector<std::pair<int, float>>> gpu_buckets;
     std::vector<std::vector<std::pair<int, float>>> peer_buckets;
     std::vector<std::vector<std::pair<int, float>>> cpu_buckets;
+    std::vector<int> staged_experts;   // per MoE layer of a prompt chunk: experts copied to the staging area, in slot order
 
     std::unique_ptr<CpuMxfp4Pool> cpu_pool;
 
@@ -1300,7 +1315,19 @@ struct NcEngine::Impl {
             cur_off = (cur_off + sl.nbytes + 63u) & ~size_t(63);
         }
         m.host_arena_bytes = cur_off;
-        if (cur_off > 0) m.host_arena.reset(new uint8_t[cur_off]);
+        if (cur_off > 0) {
+            // ~1.6 GiB per MoE layer, ~46 GiB in all: when Windows cannot commit it (other models running) say so instead of
+            // letting std::bad_alloc end the process
+            m.host_arena.reset(new (std::nothrow) uint8_t[cur_off]);
+            if (!m.host_arena) {
+                char msg[256];
+                std::snprintf(msg, sizeof(msg), "not enough host RAM for the experts of %s: %.2f GiB more could not be allocated "
+                              "(all host experts need ~46 GiB; close other models)", m.ckpt_prefix.c_str(),
+                              (double)cur_off / (1024.0 * 1024.0 * 1024.0));
+                err = msg;
+                return false;
+            }
+        }
 
         // Load host-resident experts in parallel
         const int n_thr = std::min(16, nc_usable_cpu_count());   // the affinity mask, not every online CPU
@@ -1844,7 +1871,19 @@ struct NcEngine::Impl {
             cur_off = (cur_off + m.eb.total() + 63u) & ~size_t(63);
         }
         m.host_arena_bytes = cur_off;
-        if (cur_off > 0) m.host_arena.reset(new uint8_t[cur_off]);
+        if (cur_off > 0) {
+            // ~1.6 GiB per MoE layer, ~46 GiB in all: when Windows cannot commit it (other models running) say so instead of
+            // letting std::bad_alloc end the process
+            m.host_arena.reset(new (std::nothrow) uint8_t[cur_off]);
+            if (!m.host_arena) {
+                char msg[256];
+                std::snprintf(msg, sizeof(msg), "not enough host RAM for the experts of %s: %.2f GiB more could not be allocated "
+                              "(all host experts need ~46 GiB; close other models)", m.ckpt_prefix.c_str(),
+                              (double)cur_off / (1024.0 * 1024.0 * 1024.0));
+                err = msg;
+                return false;
+            }
+        }
 
         const int n_thr = std::min(16, nc_usable_cpu_count());   // the affinity mask, not every online CPU
         if (cur_off > 0) {
@@ -2101,6 +2140,7 @@ struct NcEngine::Impl {
     struct MoeDispatchPlan {
         int  n_gpu_tasks = 0;
         int  n_gpu_groups = 0;
+        int  n_stage_groups = 0;   // staged (copied-in) expert groups, after the n_gpu_groups cached ones in d_groups
         int  n_peer_tasks = 0;
         int  n_peer_groups = 0;
         int  pkt_slot = -1;
@@ -2187,6 +2227,7 @@ struct NcEngine::Impl {
         plan.pre_chunk_lru = m.lru_clock;
         plan.n_gpu_tasks = 0;
         plan.n_gpu_groups = 0;
+        plan.n_stage_groups = 0;
         plan.n_peer_tasks = 0;
         plan.n_peer_groups = 0;
         plan.pkt_slot = -1;
@@ -2370,10 +2411,14 @@ struct NcEngine::Impl {
             const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
-            const size_t max_gpu_g  = (T >= 32 && g.sm_version >= 80 && mxfp4_tc_shape) ? 64 : base_gpu_g;
-            const size_t max_peer_g = (T >= 32 && peer.active() && peer.sm_version >= 80 && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            const size_t max_gpu_g  = (T >= 32 && nc_grouped_mxfp4_tc_supported(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            const size_t max_peer_g = (T >= 32 && peer.active() && nc_grouped_mxfp4_tc_supported(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
             int tok_off = 0, grp_cnt = 0;
             int p_tok_off = 0, p_grp_cnt = 0;
+            // A prompt chunk sends the experts it needs and the cache lacks to the staging area (GPU) rather than the CPU pool;
+            // what does not fit there still goes to the CPU.
+            const bool stage_ok = (T >= 32 && g.stage_slots > 0 && !m.is_kquant && m.eb.total() <= g.stage_slot_bytes);
+            staged_experts.clear();
             for (int e = 0; e < E; ++e) {
                 const auto& gb = gpu_buckets[(size_t)e];
                 if (!gb.empty()) {
@@ -2418,7 +2463,10 @@ struct NcEngine::Impl {
                     }
                 }
                 const auto& cb = cpu_buckets[(size_t)e];
-                if (!cb.empty()) {
+                if (!cb.empty() && stage_ok && m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 &&
+                    (int)staged_experts.size() < g.stage_slots) {
+                    staged_experts.push_back(e);   // its groups follow the cached ones (below)
+                } else if (!cb.empty()) {
                     for (size_t i = 0; i < cb.size(); i += 8) {
                         int c = (int)std::min<size_t>(8, cb.size() - i);
                         CpuExpertGroup cg;
@@ -2442,8 +2490,34 @@ struct NcEngine::Impl {
             plan.n_gpu_groups = grp_cnt;
             plan.n_peer_tasks = p_tok_off;
             plan.n_peer_groups = p_grp_cnt;
-            if (grp_cnt > 0) {
-                cudaMemcpyAsync(g.d_groups, g.h_groups, (size_t)grp_cnt * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice, g.stream);
+            // Staged experts: one H2D copy each (the host slice has the slot layout: w1, w1 scales, w2, w2 scales) on
+            // copy_stream, overlapping the mixer, the shared expert and the cached experts queued on `stream`.
+            for (size_t si = 0; si < staged_experts.size(); ++si) {
+                const int e = staged_experts[si];
+                uint8_t* base = g.d_stage_pool + si * g.stage_slot_bytes;
+                cudaMemcpyAsync(base, m.host_w1_p(e), m.eb.total(), cudaMemcpyHostToDevice, g.copy_stream);
+                const auto& cb = cpu_buckets[(size_t)e];
+                for (size_t i = 0; i < cb.size(); i += max_gpu_g) {
+                    int c = (int)std::min<size_t>(max_gpu_g, cb.size() - i);
+                    GpuExpertGroup grp;
+                    grp.w1_packed  = base;
+                    grp.w1_scale   = base + m.eb.w1_packed;
+                    grp.w2_packed  = base + m.eb.w1_packed + m.eb.w1_scale;
+                    grp.w2_scale   = base + m.eb.w1_packed + m.eb.w1_scale + m.eb.w2_packed;
+                    grp.tok_offset = tok_off;
+                    grp.count      = c;
+                    g.h_groups[grp_cnt + plan.n_stage_groups++] = grp;
+                    for (int j = 0; j < c; ++j) {
+                        g.h_task_tok[tok_off + j] = cb[i + j].first;
+                        g.h_task_wt[tok_off + j]  = cb[i + j].second;
+                    }
+                    tok_off += c;
+                }
+            }
+            if (!staged_experts.empty()) cudaEventRecord(g.ev_stage, g.copy_stream);
+            if (grp_cnt + plan.n_stage_groups > 0) {
+                cudaMemcpyAsync(g.d_groups, g.h_groups, (size_t)(grp_cnt + plan.n_stage_groups) * sizeof(GpuExpertGroup),
+                                cudaMemcpyHostToDevice, g.stream);
                 cudaMemcpyAsync(g.d_task_tok, g.h_task_tok, (size_t)tok_off * sizeof(int32_t), cudaMemcpyHostToDevice, g.stream);
                 cudaMemcpyAsync(g.d_task_wt, g.h_task_wt, (size_t)tok_off * sizeof(float), cudaMemcpyHostToDevice, g.stream);
                 cudaEventRecord(g.ev_h2d_groups, g.stream);
@@ -2535,7 +2609,7 @@ struct NcEngine::Impl {
                         peer.d_latent_in, peer.d_groups, plan.n_peer_groups,
                         peer.d_task_tok, peer.d_task_wt, peer.d_moe_inter, peer.d_latent_accum,
                         L, cfg.expert_hidden_dim, cfg.clamp_scale, peer.stream,
-                        (T >= 32 && peer.sm_version >= 80 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                        (T >= 32 && nc_grouped_mxfp4_tc_supported(peer.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
                 }
             }
             if (peer_direct_signal) {
@@ -2612,8 +2686,18 @@ struct NcEngine::Impl {
                     g.d_latent_in, g.d_groups, plan.n_gpu_groups,
                     g.d_task_tok, g.d_task_wt, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream,
-                    (T >= 32 && g.sm_version >= 80 && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                    (T >= 32 && nc_grouped_mxfp4_tc_supported(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
             }
+        }
+
+        if (plan.n_stage_groups > 0) {
+            // the staged experts' copies (copy_stream) must have landed
+            cudaStreamWaitEvent(g.stream, g.ev_stage, 0);
+            nc_mxfp4_experts_gpu_grouped(
+                g.d_latent_in, g.d_groups + plan.n_gpu_groups, plan.n_stage_groups,
+                g.d_task_tok, g.d_task_wt, g.d_moe_inter, g.d_latent_accum,
+                L, I, cfg.clamp_scale, g.stream,
+                nc_grouped_mxfp4_tc_supported(g.sm_version));
         }
 
         // PR #4: join Peer GPU output EXACTLY ONCE here after primary GPU experts launch (true 3-way GPU0 + GPU1 + CPU overlap!)
@@ -2797,6 +2881,11 @@ void NcEngine::unload() {
         cudaEventDestroy(impl_->mtp.moe.promo_ev);
         impl_->mtp.moe.promo_ev = nullptr;
     }
+    auto unregister_arena = [](MoeLayerWeights& m) {
+        if (m.host_registered) { (void)cudaHostUnregister(m.host_arena.get()); m.host_registered = false; }
+    };
+    for (auto& bw : impl_->blocks) unregister_arena(bw.moe);
+    unregister_arena(impl_->mtp.moe);
     if (impl_->peer.active()) impl_->peer.free_all(impl_->gpus.empty() ? 0 : impl_->gpus[0].dev_id);
     for (auto& g : impl_->gpus) g.free_all();
     impl_->gpus.clear();
@@ -3200,6 +3289,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     impl_->gdp_states.resize((size_t)cfg_.num_gdp_layers);
     impl_->dsa_caches.resize((size_t)cfg_.num_dsa_layers);
     size_t total_ram_bytes = 0;
+    size_t stage_pinned_bytes = 0;   // host expert arenas page-locked for the prompt staging copies
 
     for (int b = 0; b < n_blocks; ++b) {
         const auto& spec = cfg_.blocks[(size_t)b];
@@ -3543,6 +3633,16 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             const size_t gran = (size_t)nc_vmm_granularity(g.dev_id);
             avail_b = (avail_b > gran) ? (avail_b - gran) : 0;
         }
+        // --prefill-experts gpu: the staging area comes out of the expert cache's share (one MXFP4 expert per slot).
+        size_t stage_slot_b = 0;
+        int stage_slots = 0;
+        if (opts.prefill_experts_gpu && !gpu_moes.empty()) {
+            for (auto& pr : gpu_moes) if (!pr.first->is_kquant) stage_slot_b = std::max(stage_slot_b, pr.first->eb.total());
+            stage_slots = (stage_slot_b > 0) ? std::max(0, std::min(opts.prefill_stage_slots, cfg_.num_experts)) : 0;
+            const size_t stage_b = (size_t)stage_slots * stage_slot_b;
+            if (stage_slots > 0 && avail_b > 2 * stage_b) avail_b -= stage_b;
+            else stage_slots = 0;
+        }
         int slots_per_layer = 0;
         if (!gpu_moes.empty()) {
             size_t sum_eb = 0;
@@ -3570,6 +3670,17 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 g.elastic_moes[i]->d_expert_pool = g.elastic_exp_vmm.base() + g.elastic_moe_off[i];
             }
         }
+        if (stage_slots > 0) {
+            // no layer misses more experts than the cache does not hold
+            stage_slots = std::min(stage_slots, cfg_.num_experts - std::min(slots_per_layer, cfg_.num_experts));
+            if (stage_slots > 0) {
+                g.d_stage_pool = g.dev_alloc<uint8_t>((size_t)stage_slots * stage_slot_b, err);
+                if (!g.d_stage_pool) return false;
+                g.stage_slots = stage_slots;
+                g.stage_slot_bytes = stage_slot_b;
+                NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_stage, cudaEventDisableTiming));
+            }
+        }
         placement_.vram_slots_per_moe[(size_t)gi] = slots_per_layer;
         for (auto& pr : gpu_moes) {
             MoeLayerWeights* mp = pr.first;
@@ -3583,6 +3694,16 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 ? impl_->gguf_load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr)
                 : impl_->load_moe_experts_placed(g, *mp, cfg_, slots_per_layer, opts.promote_thresh, err, peer_arg, peer_sl_arg, hot_ptr);
             if (!ok) return false;
+            if (g.stage_slots > 0 && mp->host_arena && mp->host_arena_bytes > 0) {
+                // page-locked host experts copy to the staging area at PCIe speed; where Windows refuses more locked memory
+                // the copies still work, through the driver's pageable path (slower)
+                if (cudaHostRegister(mp->host_arena.get(), mp->host_arena_bytes, 0) == cudaSuccess) {
+                    mp->host_registered = true;
+                    stage_pinned_bytes += mp->host_arena_bytes;
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
             if (opts.promote_thresh > 0 && !mp->pinned_mxfp4_no_host) {
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&mp->promo_ev, cudaEventDisableTiming));
             }
@@ -3591,6 +3712,15 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             total_ram_bytes += mp->host_arena_bytes;
             placement_.expert_vram_gib[(size_t)gi] += (double)((size_t)mp->vram_slots * mp->eb.total()) / (1024.0 * 1024.0 * 1024.0);
             placement_.peer_expert_vram_gib += (double)((size_t)mp->peer_vram_slots * mp->eb.total()) / (1024.0 * 1024.0 * 1024.0);
+        }
+    }
+    if (!opts.quiet) {
+        for (const auto& g : impl_->gpus) {
+            if (g.stage_slots > 0) {
+                std::fprintf(stderr, "[nc] Prompt experts on GPU %d: staging %d slots (%.2f GiB); host experts page-locked %.2f of %.2f GiB\n",
+                             g.dev_id, g.stage_slots, (double)((size_t)g.stage_slots * g.stage_slot_bytes) / (1024.0 * 1024.0 * 1024.0),
+                             (double)stage_pinned_bytes / (1024.0 * 1024.0 * 1024.0), (double)total_ram_bytes / (1024.0 * 1024.0 * 1024.0));
+            }
         }
     }
     placement_.total_vram_experts = total_vram_exp;

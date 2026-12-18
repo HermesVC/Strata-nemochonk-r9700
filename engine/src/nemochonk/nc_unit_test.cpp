@@ -1639,6 +1639,13 @@ static bool test_gpu_sampling() {
 }
 
 static bool test_mxfp4_tc_grouped_parity() {
+    int cc_major = 0, cc_minor = 0;
+    cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
+    cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, 0);
+    if (!nc_grouped_mxfp4_tc_supported(cc_major * 10 + cc_minor)) {
+        std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: no tensor-core path on this device (groups stay <= 8 tokens)\n");
+        return true;
+    }
     const int T = 32, L = 768, I = 768;
     const float clamp_s = 16.0f;
     std::mt19937 rng(4242);
@@ -1868,6 +1875,122 @@ static bool test_dsa_indexer_tc_parity() {
     std::printf("[%s] DSA Indexer WMMA TC (T=%d, kv=%d, K=%d): mismatch=%d | ref=%.3fms tc=%.3fms (%.2fx)\n",
                 pass ? "PASS/CHECK" : "FAIL", T, kv_len, K, mismatch, ref_ms * 0.2f, tc_ms * 0.2f, ref_ms / (tc_ms + 1e-6f));
     return pass;
+}
+
+// HIP: the tiled prompt scorer (use_tc on HIP) must give the same bits as k_dsa_indexer_scores_vec for every (query, key)
+// it writes, and therefore the same top-k sets.  Shapes cover partial query tiles (37, 100), contexts that are not a multiple
+// of the 64-key block (3037, 70101) and chunks after a long prefix (32512, 70001).
+static bool test_dsa_indexer_tiled_bitwise() {
+#if !defined(STRATA_USE_HIP)
+    std::printf("[PASS/CHECK] DSA Indexer tiled scorer: HIP only (CUDA uses the tensor-core scorer)\n");
+    return true;
+#else
+    struct Shape { int T, pos_start; };
+    const Shape shapes[] = {{16, 0}, {37, 3000}, {256, 32512}, {100, 70001}};
+    const int H = 4, D = 128, K = 2048;
+    bool pass = true;
+    for (const Shape& sh : shapes) {
+        const int T = sh.T, pos_start = sh.pos_start, kv_len = pos_start + T;
+        std::mt19937 rng(4242 + T);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        std::vector<uint16_t> hq((size_t)T * H * D), hw((size_t)T * H), hk((size_t)kv_len * D);
+        for (auto& v : hq) v = f32_to_bf16(dist(rng));
+        for (auto& v : hw) v = f32_to_bf16(std::abs(dist(rng)) + 0.1f);
+        for (auto& v : hk) v = f32_to_bf16(dist(rng));
+
+        __nv_bfloat16 *dq, *dw, *dk;
+        float *d_ref, *d_til;
+        int32_t *d_top_ref, *d_top_til;
+        cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dw, hw.size() * 2); cudaMalloc(&dk, hk.size() * 2);
+        cudaMalloc(&d_ref, (size_t)T * kv_len * sizeof(float));
+        cudaMalloc(&d_til, (size_t)T * kv_len * sizeof(float));
+        cudaMalloc(&d_top_ref, (size_t)T * K * sizeof(int32_t));
+        cudaMalloc(&d_top_til, (size_t)T * K * sizeof(int32_t));
+        cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+        // different fill bytes: a score the tiled kernel fails to write cannot match by accident
+        cudaMemset(d_ref, 0x11, (size_t)T * kv_len * sizeof(float));
+        cudaMemset(d_til, 0x7f, (size_t)T * kv_len * sizeof(float));
+
+        nc_dsa_indexer_topk(dq, dw, dk, d_ref, d_top_ref, pos_start, T, H, D, K, nullptr, nullptr, false);
+        nc_dsa_indexer_topk(dq, dw, dk, d_til, d_top_til, pos_start, T, H, D, K, nullptr, nullptr, true);
+        cudaDeviceSynchronize();
+
+        std::vector<float> sref((size_t)T * kv_len), stil((size_t)T * kv_len);
+        cudaMemcpy(sref.data(), d_ref, sref.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(stil.data(), d_til, stil.size() * 4, cudaMemcpyDeviceToHost);
+        std::vector<int32_t> tref((size_t)T * K), ttil((size_t)T * K);
+        cudaMemcpy(tref.data(), d_top_ref, tref.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(ttil.data(), d_top_til, ttil.size() * 4, cudaMemcpyDeviceToHost);
+
+        long long bad_scores = 0, bad_topk = 0;
+        for (int t = 0; t < T; ++t) {
+            const int n_valid = pos_start + t + 1;
+            if (std::memcmp(&sref[(size_t)t * kv_len], &stil[(size_t)t * kv_len], (size_t)n_valid * 4) != 0) {
+                for (int j = 0; j < n_valid; ++j)
+                    if (std::memcmp(&sref[(size_t)t * kv_len + j], &stil[(size_t)t * kv_len + j], 4) != 0) ++bad_scores;
+            }
+            const int kk = std::min(K, n_valid);
+            std::set<int32_t> a(tref.begin() + (size_t)t * K, tref.begin() + (size_t)t * K + kk);
+            std::set<int32_t> b(ttil.begin() + (size_t)t * K, ttil.begin() + (size_t)t * K + kk);
+            if (a != b) ++bad_topk;
+        }
+        cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(d_ref); cudaFree(d_til); cudaFree(d_top_ref); cudaFree(d_top_til);
+        const bool ok = (bad_scores == 0 && bad_topk == 0);
+        std::printf("[%s] DSA Indexer tiled scorer (T=%d, pos_start=%d): %lld scores differ, %lld top-k sets differ\n",
+                    ok ? "PASS" : "FAIL", T, pos_start, bad_scores, bad_topk);
+        pass &= ok;
+    }
+    return pass;
+#endif
+}
+
+// HIP: time of the per-query scorer vs the tiled one (both followed by the same top-k) over growing contexts, T = 256 queries.
+// Informational: prints the times, never fails.
+static bool test_dsa_indexer_tiled_speed() {
+#if !defined(STRATA_USE_HIP)
+    return true;
+#else
+    const int T = 256, H = 4, D = 128, K = 2048;
+    const int kvs[] = {32768, 131072, 524288};
+    std::mt19937 rng(99);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    for (int kv_len : kvs) {
+        const int pos_start = kv_len - T;
+        std::vector<uint16_t> hq((size_t)T * H * D), hw((size_t)T * H), hk((size_t)kv_len * D);
+        for (auto& v : hq) v = f32_to_bf16(dist(rng));
+        for (auto& v : hw) v = f32_to_bf16(std::abs(dist(rng)) + 0.1f);
+        for (auto& v : hk) v = f32_to_bf16(dist(rng));
+        __nv_bfloat16 *dq, *dw, *dk;
+        float* d_sc;
+        int32_t* d_top;
+        cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dw, hw.size() * 2); cudaMalloc(&dk, hk.size() * 2);
+        cudaMalloc(&d_sc, (size_t)T * kv_len * sizeof(float));
+        cudaMalloc(&d_top, (size_t)T * K * sizeof(int32_t));
+        cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
+        float ms[2] = {0, 0};
+        for (int mode = 0; mode < 2; ++mode) {
+            nc_dsa_indexer_topk(dq, dw, dk, d_sc, d_top, pos_start, T, H, D, K, nullptr, nullptr, mode == 1);  // warm-up
+            cudaEvent_t e0, e1;
+            cudaEventCreate(&e0); cudaEventCreate(&e1);
+            cudaEventRecord(e0);
+            for (int it = 0; it < 3; ++it)
+                nc_dsa_indexer_topk(dq, dw, dk, d_sc, d_top, pos_start, T, H, D, K, nullptr, nullptr, mode == 1);
+            cudaEventRecord(e1);
+            cudaEventSynchronize(e1);
+            cudaEventElapsedTime(&ms[mode], e0, e1);
+            ms[mode] /= 3.0f;
+            cudaEventDestroy(e0); cudaEventDestroy(e1);
+        }
+        cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(d_sc); cudaFree(d_top);
+        std::printf("[INFO] DSA indexer scores+top-k, T=%d kv=%d: per-query %.3f ms, tiled %.3f ms (%.2fx)\n",
+                    T, kv_len, ms[0], ms[1], ms[0] / (ms[1] + 1e-6f));
+    }
+    return true;
+#endif
 }
 
 static bool test_dense_bf16_prefill_cache() {
@@ -2274,6 +2397,8 @@ int main() {
     ok &= test_mxfp4_tc_grouped_parity();
     ok &= test_mmproj_gguf();
     ok &= test_dsa_indexer_tc_parity();
+    ok &= test_dsa_indexer_tiled_bitwise();
+    ok &= test_dsa_indexer_tiled_speed();
     ok &= test_dense_bf16_prefill_cache();
     ok &= test_dsa_kv_quant_parity();
     ok &= test_mtp_spec_sampling_single_step();

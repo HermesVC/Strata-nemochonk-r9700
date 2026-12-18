@@ -110,6 +110,11 @@ void print_usage() {
         "  --reasoning EFFORT     low | high | max | none (default: low)\n"
         "  --prompt TEXT          Raw text prompt (BOS + BPE, no chat tags)\n"
         "  --ids CSV              Comma-separated token IDs\n"
+        "  --ids-file PATH        Token IDs as little-endian int32 (binary)\n"
+        "  --ids-out PATH         Write the generated token IDs as CSV\n"
+        "  --prefill-experts gpu|cpu  Prompt chunks: copy the experts the VRAM cache lacks and run them on the GPU (gpu,\n"
+        "                         default on HIP) or run them on the CPU (cpu, default on CUDA)\n"
+        "  --prefill-stage-slots N    VRAM staging slots for those experts, one MoE layer at a time (default 320)\n"
         "  --gen N                Max tokens to generate (default: 128)\n"
         "  --gpus N               Number of GPUs (1 or 2, default: 1)\n"
         "  --gpu-ids CSV          Explicit CUDA device IDs (e.g. 0 or 0,1)\n"
@@ -521,6 +526,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 int main(int argc, char** argv) {
     NcEngineOpts opts;
     std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path;
+    std::string ids_file, ids_out;  // --ids-file: little-endian int32 token ids; --ids-out: the generated ids as CSV
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
     int gen_n = 128;
@@ -555,6 +561,8 @@ int main(int argc, char** argv) {
         else if (a == "--reasoning") reasoning_effort = nx();
         else if (a == "--prompt") prompt_txt = nx();
         else if (a == "--ids") ids_csv = nx();
+        else if (a == "--ids-file") ids_file = nx();
+        else if (a == "--ids-out") ids_out = nx();
         else if (a == "--gen") gen_n = std::atoi(nx().c_str());
         else if (a == "--gpus") num_gpus_flag = std::atoi(nx().c_str());
         else if (a == "--gpu-ids") { opts.gpu_ids = parse_csv_ints(nx()); explicit_gpu_ids = true; }
@@ -584,6 +592,13 @@ int main(int argc, char** argv) {
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
         else if (a == "--expert-profile") opts.expert_profile = nx();
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);
+        else if (a == "--prefill-experts") {
+            const std::string v = nx();
+            if (v == "gpu") opts.prefill_experts_gpu = true;
+            else if (v == "cpu") opts.prefill_experts_gpu = false;
+            else { std::fprintf(stderr, "Unknown --prefill-experts '%s' (expected gpu or cpu)\n", v.c_str()); return 2; }
+        }
+        else if (a == "--prefill-stage-slots") opts.prefill_stage_slots = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--cpu-threads") opts.cpu_threads = std::atoi(nx().c_str());
         else if (a == "--temp") temp = std::strtof(nx().c_str(), nullptr);
         else if (a == "--top-p") top_p = std::strtof(nx().c_str(), nullptr);
@@ -764,6 +779,12 @@ int main(int argc, char** argv) {
     std::vector<int> prompt_ids;
     if (!ids_csv.empty()) {
         prompt_ids = parse_csv_ints(ids_csv);
+    } else if (!ids_file.empty()) {
+        std::ifstream f(ids_file, std::ios::binary);
+        if (!f) { std::fprintf(stderr, "ERROR: cannot open --ids-file %s\n", ids_file.c_str()); return 2; }
+        int32_t v = 0;
+        while (f.read(reinterpret_cast<char*>(&v), sizeof(v))) prompt_ids.push_back((int)v);
+        if (prompt_ids.empty()) { std::fprintf(stderr, "ERROR: --ids-file %s holds no ids\n", ids_file.c_str()); return 2; }
     } else if (!chat_msg.empty()) {
         prompt_ids = tok.encode_chat_v15(chat_msg, system_msg, reasoning_effort);
     } else if (!prompt_txt.empty()) {
@@ -889,6 +910,12 @@ int main(int argc, char** argv) {
     }
     auto t_tg1 = std::chrono::steady_clock::now();
     double tg_s = std::chrono::duration<double>(t_tg1 - t_tg0).count();
+    if (!ids_out.empty()) {
+        std::ofstream f(ids_out);
+        for (size_t i = 0; i < gen_ids.size(); ++i) f << (i ? "," : "") << gen_ids[i];
+        f << "\n";
+        if (!f) { std::fprintf(stderr, "ERROR: cannot write --ids-out %s\n", ids_out.c_str()); return 1; }
+    }
 
     const auto& st = eng.stats();
     double hit_pct = st.total_expert_lookups > 0

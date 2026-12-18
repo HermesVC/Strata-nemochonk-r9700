@@ -52,9 +52,17 @@ if(NEMOCHONK_HIP)
   endif()
   set(CMAKE_HIP_STANDARD 17)
   set(CMAKE_HIP_STANDARD_REQUIRED ON)
+  # Windows TheRock SDK: the device library lives under <rocm>/lib/llvm/amdgcn/bitcode, not where clang looks with HIP_PATH set,
+  # so the compiler identification fails with "cannot find ROCm device library".  Hand clang the path for every HIP compile.
+  if(WIN32 AND NOT CMAKE_HIP_FLAGS AND DEFINED ENV{HIP_PATH})
+    file(GLOB _nc_amdgcn "$ENV{HIP_PATH}/lib/llvm/amdgcn/bitcode")
+    if(_nc_amdgcn)
+      set(CMAKE_HIP_FLAGS "--rocm-device-lib-path=$ENV{HIP_PATH}/lib/llvm/amdgcn/bitcode")
+    endif()
+  endif()
   enable_language(HIP)
-  find_package(hip REQUIRED)
-  find_package(hipblas REQUIRED)
+  find_package(hip CONFIG REQUIRED)
+  find_package(hipblas CONFIG REQUIRED)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 elseif(_nc_standalone)
   if(NOT _nc_arch_user_set)
@@ -114,6 +122,12 @@ else()
 endif()
 
 list(APPEND _nc_core_srcs ${_engine_root}/src/spec/suffix_drafter.cpp)
+if(NEMOCHONK_HIP)
+  # The shim's cudaMemGetInfo is strata::hip_compat::mem_get_info on Windows: hipMemGetInfo there counts only this process's
+  # allocations, so the expert cache sized from it would overfill the card (WDDM then pages VRAM out to system RAM).  The main
+  # engine's wrapper in src/core/device.cu lowers the free figure by what Windows' video memory budget withholds.
+  list(APPEND _nc_core_srcs ${_engine_root}/src/core/device.cu)
+endif()
 add_library(nemochonk_core STATIC ${_nc_core_srcs})
 target_include_directories(nemochonk_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
@@ -124,12 +138,27 @@ target_include_directories(nemochonk_core PUBLIC
 )
 if(NEMOCHONK_HIP)
   set(_nc_hip_compat "${_engine_root}/include/strata/hip_compat")
-  set_source_files_properties(nc_kernels.cu nc_kquant_kernels.cu nc_engine.cu nc_main.cpp nc_unit_test.cpp PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(nc_kernels.cu nc_kquant_kernels.cu nc_engine.cu nc_main.cpp nc_unit_test.cpp
+                              ${_engine_root}/src/core/device.cu PROPERTIES LANGUAGE HIP)
   target_include_directories(nemochonk_core BEFORE PUBLIC "${_nc_hip_compat}")
-  target_compile_definitions(nemochonk_core PUBLIC STRATA_USE_HIP=1)
+  # STRATA_HIP_ARCHS: the compiled targets, as cmake/hip_backend.cmake passes them (src/core/device.cu names them when a card's
+  # architecture is missing from the build).
+  string(REPLACE ";" "," _nc_hip_archs "${CMAKE_HIP_ARCHITECTURES}")
+  target_compile_definitions(nemochonk_core PUBLIC STRATA_USE_HIP=1 "STRATA_HIP_ARCHS=\"${_nc_hip_archs}\"")
   # The shim renames the CUDA runtime to HIP; force-include it into every host and device source, as the main engine does.
+  # On Windows the CXX compiler is MSVC, which takes /FI instead of -include.
+  file(TO_CMAKE_PATH "${_nc_hip_compat}/cuda_runtime.h" _nc_hc_force)
   target_compile_options(nemochonk_core PUBLIC
-    "$<$<COMPILE_LANGUAGE:CXX,HIP>:SHELL:-include ${_nc_hip_compat}/cuda_runtime.h>")
+    "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-include ${_nc_hc_force}>"
+    "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/FI${_nc_hc_force}>"
+    "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:SHELL:-include ${_nc_hc_force}>")
+  if(WIN32 AND CMAKE_HIP_COMPILER_ID STREQUAL "Clang")
+    # CMake's Windows-Clang link rule passes -nostdlib; clang records the CRT dependency in an object only when it was compiled
+    # with --dependent-lib (the MSVC CXX objects carry it, the HIP objects do not), so an exe made of HIP objects alone
+    # (nc_main.cpp and nc_unit_test.cpp compile as HIP) would not find the CRT at link time.
+    target_compile_options(nemochonk_core PUBLIC
+      "$<$<COMPILE_LANGUAGE:HIP>:SHELL:-D_DLL -D_MT -Xclang --dependent-lib=msvcrt>")
+  endif()
   target_link_libraries(nemochonk_core PUBLIC hip::host roc::hipblas Threads::Threads)
 else()
   target_link_libraries(nemochonk_core PUBLIC

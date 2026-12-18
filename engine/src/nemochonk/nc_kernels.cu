@@ -35,6 +35,26 @@ bool nc_device_has_bf16_tc(int dev_id) {
     return nc_device_sm_version(dev_id) >= 80;
 }
 
+bool nc_grouped_mxfp4_tc_supported(int sm_version) {
+#if defined(STRATA_USE_HIP)
+    // RDNA4 (gfx12) has BF16 WMMA bodies of the grouped kernels; other AMD targets keep the CUDA-core kernels.  The answer is
+    // for the current device (one card per process here).
+    (void)sm_version;
+    static const bool gfx12 = [] {
+        int dev = 0;
+        cudaDeviceProp p{};
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&p, dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        return std::strncmp(p.gcnArchName, "gfx12", 5) == 0;
+    }();
+    return gfx12;
+#else
+    return sm_version >= 80;
+#endif
+}
+
 static int current_device_sm() {
     int dev = 0;
     cudaGetDevice(&dev);
@@ -1724,6 +1744,87 @@ k_dsa_indexer_scores_vec(const __nv_bfloat16* __restrict__ q_idx,
     }
 }
 
+#if defined(STRATA_USE_HIP)
+// Tiled prompt scorer for HIP, where the tensor-core scorer below does not exist.  k_dsa_indexer_scores_vec reads every key
+// once per query: a chunk of T queries over a long context reads the key cache T times (at 500K that is ~128 MB per query
+// and per indexed layer).  Here a block keeps kIdxTileQ queries in LDS and walks kIdxTileKeyGroups groups of 8 keys, so each
+// key is read once per kIdxTileQ queries.  The value of every (query, key) is computed with the same per-lane expression,
+// the same butterfly and the same head order as k_dsa_indexer_scores_vec, so the scores are bit-identical to it
+// (nc_unit_test: test_dsa_indexer_tiled_bitwise).
+constexpr int kIdxTileQ = 8;
+constexpr int kIdxTileHeads = 4;                          // the model's indexer heads; more fall back to the per-query kernel
+constexpr int kIdxTileKeyGroups = 8;                      // 8 groups x 8 keys = 64 keys per block
+constexpr int kIdxTileKeys = 8 * kIdxTileKeyGroups;
+
+__global__ void __launch_bounds__(128)
+k_dsa_indexer_scores_tiled(const __nv_bfloat16* __restrict__ q_idx,
+                           const __nv_bfloat16* __restrict__ w_idx,
+                           const __nv_bfloat16* __restrict__ idx_k_cache,
+                           float* __restrict__ scores,
+                           int pos_start, int T, int score_stride, int idx_heads, float w_scale) {
+    const int t0 = blockIdx.y * kIdxTileQ;
+    const int tid = threadIdx.x;
+    const int hw = tid >> 4;     // 0..7: the key of the group
+    const int slane = tid & 15;  // 0..15 (16 lanes x 8 BF16s = 128 dims)
+
+    __shared__ uint4 s_q[kIdxTileQ][kIdxTileHeads][16];   // 8 KB: queries of the tile
+    __shared__ float s_w[kIdxTileQ][kIdxTileHeads];
+
+    const int nq_vecs = idx_heads * 16;
+    for (int i = tid; i < kIdxTileQ * nq_vecs; i += 128) {
+        const int qi = i / nq_vecs;
+        const int r = i - qi * nq_vecs;
+        const int t = t0 + qi;
+        s_q[qi][r >> 4][r & 15] = (t < T)
+            ? __ldg(reinterpret_cast<const uint4*>(q_idx + ((int64_t)t * idx_heads + (r >> 4)) * 128) + (r & 15))
+            : make_uint4(0u, 0u, 0u, 0u);
+    }
+    for (int i = tid; i < kIdxTileQ * idx_heads; i += 128) {
+        const int qi = i / idx_heads;
+        const int h = i - qi * idx_heads;
+        const int t = t0 + qi;
+        s_w[qi][h] = (t < T) ? nc_bf16_to_f32_dev(w_idx[(int64_t)t * idx_heads + h]) * w_scale : 0.0f;
+    }
+    __syncthreads();
+
+    const int n_q = (T - t0 < kIdxTileQ) ? (T - t0) : kIdxTileQ;  // uniform over the block
+    for (int g = 0; g < kIdxTileKeyGroups; ++g) {
+        const int j = blockIdx.x * kIdxTileKeys + g * 8 + hw;
+        const uint4 kb = (j < score_stride)
+            ? __ldg(reinterpret_cast<const uint4*>(idx_k_cache + (int64_t)j * 128) + slane)
+            : make_uint4(0u, 0u, 0u, 0u);
+        const float2 k01 = nc_bf162_to_f32x2_dev(kb.x);
+        const float2 k23 = nc_bf162_to_f32x2_dev(kb.y);
+        const float2 k45 = nc_bf162_to_f32x2_dev(kb.z);
+        const float2 k67 = nc_bf162_to_f32x2_dev(kb.w);
+        for (int qi = 0; qi < n_q; ++qi) {
+            float total = 0.0f;
+            for (int h = 0; h < idx_heads; ++h) {
+                const uint4 qb = s_q[qi][h][slane];
+                const float2 q01 = nc_bf162_to_f32x2_dev(qb.x);
+                const float2 q23 = nc_bf162_to_f32x2_dev(qb.y);
+                const float2 q45 = nc_bf162_to_f32x2_dev(qb.z);
+                const float2 q67 = nc_bf162_to_f32x2_dev(qb.w);
+                float dot = q01.x * k01.x + q01.y * k01.y
+                          + q23.x * k23.x + q23.y * k23.y
+                          + q45.x * k45.x + q45.y * k45.y
+                          + q67.x * k67.x + q67.y * k67.y;
+                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
+                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
+                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
+                dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
+                if (slane == 0) {
+                    total = fmaf(s_w[qi][h], fmaxf(0.0f, dot), total);
+                }
+            }
+            if (slane == 0 && j <= pos_start + t0 + qi) {
+                scores[(int64_t)(t0 + qi) * score_stride + j] = total;
+            }
+        }
+    }
+}
+#endif
+
 // Tensor Core (sm_80+/sm_89/sm_120a) DSA Lightning Indexer prefill scorer:
 // 32 query tokens x 32 keys per CTA (64 threads = 2 warps), 32x less K-cache DRAM traffic + BF16 WMMA TC.
 __global__ void __launch_bounds__(64, 8)
@@ -2051,7 +2152,12 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
             q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
     } else
 #else
-    (void)use_tc;
+    // HIP has no tensor-core scorer; use_tc selects the tiled scalar scorer, bit-identical to k_dsa_indexer_scores_vec.
+    if (use_tc && T >= 16 && idx_dim == 128 && idx_heads <= kIdxTileHeads) {
+        dim3 grid_tiled((max_kv + kIdxTileKeys - 1) / kIdxTileKeys, (T + kIdxTileQ - 1) / kIdxTileQ);
+        k_dsa_indexer_scores_tiled<<<grid_tiled, 128, 0, stream>>>(
+            q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
+    } else
 #endif
     {
         dim3 grid((max_kv + 7) / 8, T);
@@ -3060,6 +3166,90 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
         }
         __syncthreads();
     }
+#elif defined(STRATA_USE_HIP) && defined(__GFX12__)
+    // RDNA4 gfx12 BF16 WMMA.  A block owns 32 weight rows (2 waves x 16) and the whole group (<= 64 tokens): each MX block of
+    // 32 inputs is dequantised once into LDS and used by up to 4 token sub-tiles of 16.  Fragment layout: A / B lane l reads
+    // row l & 15, k half l >> 4 (8 BF16); the fp32 accumulator lane l holds column l & 15 (a weight row), rows
+    // 8 * (l >> 4) + 0..7 (tokens).  LDS rows padded to 40 BF16 against bank conflicts.
+    using b8_t = short __attribute__((ext_vector_type(8)));
+    using f8_t = float __attribute__((ext_vector_type(8)));
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const int row0  = blockIdx.x * 32;
+    const int tid   = threadIdx.x;       // 0..63
+    const int wid   = tid >> 5;          // 0..1: weight rows row0 + wid * 16 ..
+    const int l16   = tid & 15;
+    const int khalf = (tid >> 4) & 1;
+    const int cnt   = grp.count;         // <= 64 (nc_grouped_mxfp4_tc_supported sizes groups)
+    if (row0 >= inter_dim || cnt <= 0) return;
+    const int nsub = (cnt + 15) >> 4;
+
+    __shared__ int32_t s_toks[64];
+    if (tid < cnt) s_toks[tid] = group_tok_ids[grp.tok_offset + tid];
+    __syncthreads();
+
+    __shared__ __align__(16) __nv_bfloat16 s_A[64][40];
+    __shared__ __align__(16) __nv_bfloat16 s_W[32][40];
+
+    f8_t acc[4];
+    #pragma unroll
+    for (int st = 0; st < 4; ++st) acc[st] = f8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const int n_blocks = latent_dim >> 5;
+    for (int blk = 0; blk < n_blocks; ++blk) {
+        for (int idx = tid; idx < nsub * 64; idx += 64) {      // 16 tokens x 4 uint4 per sub-tile
+            const int r = idx >> 2;
+            const int c = (idx & 3) << 3;
+            *reinterpret_cast<uint4*>(&s_A[r][c]) = (r < cnt)
+                ? __ldg(reinterpret_cast<const uint4*>(latent_in + (int64_t)s_toks[r] * latent_dim + blk * 32 + c))
+                : make_uint4(0, 0, 0, 0);
+        }
+        {
+            const int rr = tid >> 1;         // 0..31 (weight row)
+            const int half = tid & 1;
+            const int gr = row0 + rr;
+            if (gr < inter_dim) {
+                const uint8_t* wp = grp.w1_packed + (int64_t)gr * (latent_dim >> 1) + blk * 16 + half * 8;
+                const float sc_half = 0.5f * d_e8m0_to_f32(__ldg(grp.w1_scale + (int64_t)gr * n_blocks + blk));
+                const uint2 w2 = *reinterpret_cast<const uint2*>(wp);
+                const uint32_t ww[2] = {w2.x, w2.y};
+                #pragma unroll
+                for (int u = 0; u < 2; ++u) {
+                    uint32_t p = ww[u];
+                    #pragma unroll
+                    for (int b = 0; b < 8; ++b) {
+                        s_W[rr][half * 16 + u * 8 + b] = nc_f32_to_bf16_dev(d_e2m1_2x_reg(p >> (b * 4)) * sc_half);
+                    }
+                }
+            } else {
+                *reinterpret_cast<uint4*>(&s_W[rr][half * 16]) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(&s_W[rr][half * 16 + 8]) = make_uint4(0, 0, 0, 0);
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            const b8_t b = *reinterpret_cast<const b8_t*>(&s_W[wid * 16 + l16][ks + khalf * 8]);
+            #pragma unroll
+            for (int st = 0; st < 4; ++st) {
+                if (st < nsub) {
+                    const b8_t a = *reinterpret_cast<const b8_t*>(&s_A[st * 16 + l16][ks + khalf * 8]);
+                    acc[st] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, acc[st]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const int col = row0 + wid * 16 + l16;
+    #pragma unroll
+    for (int st = 0; st < 4; ++st) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = st * 16 + 8 * khalf + i;
+            if (r < cnt && col < inter_dim) {
+                inter_out[(int64_t)(grp.tok_offset + r) * inter_dim + col] =
+                    nc_f32_to_bf16_dev(d_clamped_relu2(acc[st][i], clamp_scale, inv_clamp));
+            }
+        }
+    }
 #else
     (void)latent_in; (void)groups; (void)group_tok_ids; (void)inter_out;
     (void)inter_dim; (void)latent_dim; (void)clamp_scale; (void)inv_clamp;
@@ -3277,6 +3467,90 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
         }
         __syncthreads();
     }
+#elif defined(STRATA_USE_HIP) && defined(__GFX12__)
+    // RDNA4 gfx12 BF16 WMMA, the W2 counterpart of k_mxfp4_w1_tc_grouped (one dequantisation per MX block for the whole group).
+    using b8_t = short __attribute__((ext_vector_type(8)));
+    using f8_t = float __attribute__((ext_vector_type(8)));
+    const GpuExpertGroup grp = groups[blockIdx.y];
+    const int row0  = blockIdx.x * 32;
+    const int tid   = threadIdx.x;       // 0..63
+    const int wid   = tid >> 5;
+    const int l16   = tid & 15;
+    const int khalf = (tid >> 4) & 1;
+    const int cnt   = grp.count;         // <= 64
+    if (row0 >= latent_dim || cnt <= 0) return;
+    const int nsub = (cnt + 15) >> 4;
+
+    __shared__ int32_t s_toks[64];
+    __shared__ float s_wts[64];
+    if (tid < cnt) {
+        s_toks[tid] = group_tok_ids[grp.tok_offset + tid];
+        s_wts[tid]  = group_weights[grp.tok_offset + tid];
+    }
+    __syncthreads();
+
+    __shared__ __align__(16) __nv_bfloat16 s_A[64][40];
+    __shared__ __align__(16) __nv_bfloat16 s_W[32][40];
+
+    f8_t acc[4];
+    #pragma unroll
+    for (int st = 0; st < 4; ++st) acc[st] = f8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const int n_blocks = inter_dim >> 5;
+    for (int blk = 0; blk < n_blocks; ++blk) {
+        for (int idx = tid; idx < nsub * 64; idx += 64) {
+            const int r = idx >> 2;
+            const int c = (idx & 3) << 3;
+            *reinterpret_cast<uint4*>(&s_A[r][c]) = (r < cnt)
+                ? __ldg(reinterpret_cast<const uint4*>(inter_in + (int64_t)(grp.tok_offset + r) * inter_dim + blk * 32 + c))
+                : make_uint4(0, 0, 0, 0);
+        }
+        {
+            const int rr = tid >> 1;
+            const int half = tid & 1;
+            const int gr = row0 + rr;
+            if (gr < latent_dim) {
+                const uint8_t* wp = grp.w2_packed + (int64_t)gr * (inter_dim >> 1) + blk * 16 + half * 8;
+                const float sc_half = 0.5f * d_e8m0_to_f32(__ldg(grp.w2_scale + (int64_t)gr * n_blocks + blk));
+                const uint2 w2 = *reinterpret_cast<const uint2*>(wp);
+                const uint32_t ww[2] = {w2.x, w2.y};
+                #pragma unroll
+                for (int u = 0; u < 2; ++u) {
+                    uint32_t p = ww[u];
+                    #pragma unroll
+                    for (int b = 0; b < 8; ++b) {
+                        s_W[rr][half * 16 + u * 8 + b] = nc_f32_to_bf16_dev(d_e2m1_2x_reg(p >> (b * 4)) * sc_half);
+                    }
+                }
+            } else {
+                *reinterpret_cast<uint4*>(&s_W[rr][half * 16]) = make_uint4(0, 0, 0, 0);
+                *reinterpret_cast<uint4*>(&s_W[rr][half * 16 + 8]) = make_uint4(0, 0, 0, 0);
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            const b8_t b = *reinterpret_cast<const b8_t*>(&s_W[wid * 16 + l16][ks + khalf * 8]);
+            #pragma unroll
+            for (int st = 0; st < 4; ++st) {
+                if (st < nsub) {
+                    const b8_t a = *reinterpret_cast<const b8_t*>(&s_A[st * 16 + l16][ks + khalf * 8]);
+                    acc[st] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, acc[st]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const int col = row0 + wid * 16 + l16;
+    #pragma unroll
+    for (int st = 0; st < 4; ++st) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = st * 16 + 8 * khalf + i;
+            if (r < cnt && col < latent_dim) {
+                atomicAdd(&latent_accum[(int64_t)s_toks[r] * latent_dim + col], s_wts[r] * acc[st][i]);
+            }
+        }
+    }
 #else
     (void)inter_in; (void)groups; (void)group_tok_ids; (void)group_weights;
     (void)latent_accum; (void)latent_dim; (void)inter_dim;
@@ -3291,6 +3565,11 @@ void nc_mxfp4_experts_gpu_grouped(
     int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream,
     bool use_tc) {
     if (n_groups <= 0) return;
+#if defined(STRATA_USE_HIP)
+    // On HIP the tensor-core kernels have bodies for gfx12 only; anywhere else a caller asking for them gets the CUDA-core
+    // kernels (which take groups of at most 8 tokens: callers size groups by nc_grouped_mxfp4_tc_supported).
+    if (!nc_grouped_mxfp4_tc_supported(0)) use_tc = false;
+#endif
     if (use_tc && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
         dim3 g1((inter_dim + 31) / 32, n_groups);
         k_mxfp4_w1_tc_grouped<<<g1, 64, 0, stream>>>(
