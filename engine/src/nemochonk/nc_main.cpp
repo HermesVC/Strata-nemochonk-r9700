@@ -112,9 +112,28 @@ void print_usage() {
         "  --ids CSV              Comma-separated token IDs\n"
         "  --ids-file PATH        Token IDs as little-endian int32 (binary)\n"
         "  --ids-out PATH         Write the generated token IDs as CSV\n"
+        "  --microbench-copies    No model: print what small copies, memsets and event records cost on the GPU timeline\n"
+        "  --microbench-cpu-experts  No model: the CPU expert pool's GB/s on this model's expert shape vs plain reads\n"
+        "                         (put --cpu-threads before it)\n"
+        "  --decode-taps PATH     Parity of the decode path: feed the prompt one token at a time and write each position's\n"
+        "                         final normed hidden state (float32, tokens x dim) to PATH (compare_kl.py vs a reference)\n"
+        "  --stress N             Correctness stress: run the prompt N times on one load (state reset in between), each\n"
+        "                         time prefill + --gen greedy tokens, and compare the last-position logits and the tokens\n"
+        "                         with the first run (exit 3 when a run differs beyond rounding)\n"
         "  --prefill-experts gpu|cpu  Prompt chunks: copy the experts the VRAM cache lacks and run them on the GPU (gpu,\n"
         "                         default on HIP) or run them on the CPU (cpu, default on CUDA)\n"
         "  --prefill-stage-slots N    VRAM staging slots for those experts, one MoE layer at a time (default 320)\n"
+        "  --window-stage N       Decode windows: a layer keeps N missing experts on the CPU and copies the rest over PCIe\n"
+        "                         to the GPU (default 2; -1 = all on the CPU; needs --prefill-experts gpu)\n"
+        "  --host-transfers copy|mapped  Small per-layer transfers of decode, verify windows and drafts by cudaMemcpyAsync\n"
+        "                         (copy) or through mapped host memory and a polled word (mapped; default on HIP, where a\n"
+        "                         small memcpy costs ~100 us of the GPU timeline; one GPU only)\n"
+        "  --profile N            Decode profiler: trace every Nth decode unit (a decode forward, or a whole MTP step);\n"
+        "                         the others record their wall time, so the trace's own cost shows (0 = off, default)\n"
+        "  --profile-levels L     Detail levels the traced units cycle through: 1 = per block, 2 = per phase,\n"
+        "                         3 = per kernel group (default 123)\n"
+        "  --profile-out DIR      Also write the raw trace as CSV files into DIR\n"
+        "  --profile-prefill      Also trace prompt chunks (every chunk; copy-stream stamps in level-3 chunks)\n"
         "  --gen N                Max tokens to generate (default: 128)\n"
         "  --gpus N               Number of GPUs (1 or 2, default: 1)\n"
         "  --gpu-ids CSV          Explicit CUDA device IDs (e.g. 0 or 0,1)\n"
@@ -129,6 +148,9 @@ void print_usage() {
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
         "  --kv bf16|q8_0|q4_0    DSA K/V cache quantization format (default: bf16)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
+        "  --host-experts exclusive|full  Host RAM keeps only the experts not in VRAM, an evicted one is copied back from\n"
+        "                         its VRAM slot (exclusive, default: saves the RAM of the experts in VRAM) or keeps a copy of\n"
+        "                         every expert (full)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
         "  --cpu-threads N        AVX2 CPU cold-expert threads (default: auto)\n"
@@ -141,7 +163,11 @@ void print_usage() {
         "  --mtp-dir PATH         External Safetensors dir or GGUF file supplying MTP head\n"
         "  --mtp-gguf PATH        Alias for --mtp-dir when supplying an MTP GGUF file\n"
         "  --mtp-depth K          MTP draft depth 1..5 (default: 3)\n"
-        "  --mtp-adaptive 0|1     Dynamically adapt MTP depth to acceptance EMA (default: 1)\n"
+        "  --mtp-adaptive 0|1     Adapt the MTP draft depth per step (default: 1; how: --mtp-policy)\n"
+        "  --mtp-policy cost|threshold  Adaptive depth: the most expected tokens per ms from measured step times and\n"
+        "                         per-position acceptance (cost; default on RDNA4) or acceptance-EMA thresholds\n"
+        "                         (threshold; default elsewhere). The depth follows timing, so two runs can round\n"
+        "                         differently at a near-tie: pin threshold or --mtp-adaptive 0 for output comparisons\n"
         "  --mtp-sample 0|1       Use MTP drafts for --temp > 0 too, via exact speculative sampling (default: 1)\n"
         "  --mmproj PATH          Pixtral GGUF vision projector (mmproj-q8_0.gguf)\n"
         "  --image PATH           Image file to attach to --chat (requires --mmproj)\n"
@@ -158,6 +184,80 @@ void print_usage() {
         "  --served-model-name S  Model ID advertised by /v1/models (default: basename of --model)\n"
         "  --version              Print version\n",
         NEMOCHONK_VERSION);
+}
+
+// --microbench-cpu-experts (no model): the CPU expert pool's throughput on experts of this model's shape (latent 768,
+// hidden 4096, MXFP4) streamed from RAM (96 experts, 320 MB, so nothing stays in cache), against the plain read bandwidth
+// of the same number of threads. Shapes are fixed here because no model is loaded.
+int run_microbench_cpu_experts(int threads) {
+    const int L = 768, I = 4096, n_exp = 96;
+    const size_t w1p = (size_t)I * L / 2, w1s = (size_t)I * L / 32, w2p = (size_t)L * I / 2, w2s = (size_t)L * I / 32;
+    const size_t eb = w1p + w1s + w2p + w2s;
+    std::vector<uint8_t> arena((size_t)n_exp * eb);
+    std::mt19937 rng(3);
+    for (auto& b : arena) b = (uint8_t)rng();
+    for (int e = 0; e < n_exp; ++e) {   // scales near 2^0 and never 0 (a 0 exponent skips the block)
+        uint8_t* base = arena.data() + (size_t)e * eb;
+        for (size_t i = 0; i < w1s; ++i) base[w1p + i] = (uint8_t)(120 + rng() % 14);
+        for (size_t i = 0; i < w2s; ++i) base[w1p + w1s + w2p + i] = (uint8_t)(120 + rng() % 14);
+    }
+    std::vector<float> x(8 * L), out(8 * L);
+    for (auto& v : x) v = (float)((int)(rng() % 2001) - 1000) / 1000.0f;
+    if (threads <= 0) threads = nc_auto_cpu_threads();
+    std::fprintf(stderr, "[mbc] CPU experts (MXFP4 %dx%d, %.2f MB each, %d in RAM), ISA %s\n", L, I, (double)eb / 1e6, n_exp,
+                 active_mxfp4_cpu_isa());
+    // plain read bandwidth with t threads
+    for (int t : {1, threads}) {
+        std::vector<std::thread> th;
+        std::vector<uint64_t> sums((size_t)t, 0);
+        const size_t n64 = arena.size() / 8, per = n64 / (size_t)t;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < 3; ++r) {
+            th.clear();
+            for (int k = 0; k < t; ++k) {
+                th.emplace_back([&, k]() {
+                    const uint64_t* p = reinterpret_cast<const uint64_t*>(arena.data()) + (size_t)k * per;
+                    uint64_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+                    for (size_t i = 0; i + 3 < per; i += 4) { s0 += p[i]; s1 += p[i + 1]; s2 += p[i + 2]; s3 += p[i + 3]; }
+                    sums[(size_t)k] += s0 ^ s1 ^ s2 ^ s3;
+                });
+            }
+            for (auto& h : th) h.join();
+        }
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[mbc] plain read, %d thread(s): %.1f GB/s (checksum %llu)\n", t, 3.0 * (double)arena.size() / s / 1e9,
+                     (unsigned long long)(sums[0] & 0xFF));
+    }
+    for (int t : {1, 2, 4, threads}) {
+        CpuMxfp4Pool pool(t);
+        for (int tokens : {1, 4}) {
+            for (int per_job : {1, 4}) {
+                std::vector<CpuExpertGroup> gs((size_t)per_job);
+                const int jobs = 240 / per_job;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int j = 0; j < jobs; ++j) {
+                    for (int k = 0; k < per_job; ++k) {
+                        const int e = (j * per_job + k) % n_exp;
+                        uint8_t* base = arena.data() + (size_t)e * eb;
+                        CpuExpertGroup& g = gs[(size_t)k];
+                        g = CpuExpertGroup{};
+                        g.w1_packed = base;
+                        g.w1_scale = base + w1p;
+                        g.w2_packed = base + w1p + w1s;
+                        g.w2_scale = base + w1p + w1s + w2p;
+                        g.count = tokens;
+                        for (int m = 0; m < tokens; ++m) { g.token_idx[m] = m; g.weight[m] = 0.1f; }
+                    }
+                    std::fill(out.begin(), out.end(), 0.0f);
+                    pool.run_groups(gs.data(), per_job, x.data(), out.data(), tokens, L, I, 16.0f);
+                }
+                const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                std::fprintf(stderr, "[mbc] pool %d thread(s), %d token(s) per expert, %d expert(s) per job: %.1f us per expert, %.1f GB/s\n",
+                             t, tokens, per_job, s / 240.0 * 1e6, 240.0 * (double)eb / s / 1e9);
+            }
+        }
+    }
+    return 0;
 }
 
 int run_info(const std::string& model_dir) {
@@ -530,6 +630,8 @@ int main(int argc, char** argv) {
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
     int gen_n = 128;
+    int stress_reps = 0;   // --stress N: run the prompt N times on one load and compare every run with the first
+    std::string decode_taps;   // --decode-taps PATH: the prompt fed one token at a time (decode path), final hidden states
     int bench_tg = 128;
     int bench_repeats = 1;
     bool explicit_gpu_ids = false;
@@ -564,6 +666,15 @@ int main(int argc, char** argv) {
         else if (a == "--ids-file") ids_file = nx();
         else if (a == "--ids-out") ids_out = nx();
         else if (a == "--gen") gen_n = std::atoi(nx().c_str());
+        else if (a == "--stress") stress_reps = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--decode-taps") decode_taps = nx();
+        else if (a == "--microbench-cpu-experts") {
+            return run_microbench_cpu_experts(opts.cpu_threads);   // --cpu-threads before it sets the pool size
+        }
+        else if (a == "--microbench-copies") {
+            // no model needed: the cost of small transfers and markers on this GPU (nc_microbench_small_copies)
+            return nc_microbench_small_copies(opts.gpu_ids.empty() ? 0 : opts.gpu_ids[0]);
+        }
         else if (a == "--gpus") num_gpus_flag = std::atoi(nx().c_str());
         else if (a == "--gpu-ids") { opts.gpu_ids = parse_csv_ints(nx()); explicit_gpu_ids = true; }
         else if (a == "--peer-device") opts.peer_device = std::atoi(nx().c_str());
@@ -590,6 +701,12 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--promote") opts.promote_thresh = std::atoi(nx().c_str());
+        else if (a == "--host-experts") {
+            const std::string v = nx();
+            if (v == "exclusive") opts.host_experts_exclusive = true;
+            else if (v == "full") opts.host_experts_exclusive = false;
+            else { std::fprintf(stderr, "[nc] --host-experts: expected exclusive or full, got '%s'\n", v.c_str()); return 2; }
+        }
         else if (a == "--expert-profile") opts.expert_profile = nx();
         else if (a == "--overlap") opts.shortcut_overlap = (std::atoi(nx().c_str()) != 0);
         else if (a == "--prefill-experts") {
@@ -599,6 +716,33 @@ int main(int argc, char** argv) {
             else { std::fprintf(stderr, "Unknown --prefill-experts '%s' (expected gpu or cpu)\n", v.c_str()); return 2; }
         }
         else if (a == "--prefill-stage-slots") opts.prefill_stage_slots = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--window-stage") {
+            const std::string v = nx();
+            char* end = nullptr;
+            const long n = std::strtol(v.c_str(), &end, 10);
+            if (v.empty() || *end != '\0' || n < -1 || n > 64) {
+                std::fprintf(stderr, "Unknown --window-stage '%s' (expected -1 or a number of experts 0..64)\n", v.c_str());
+                return 2;
+            }
+            opts.window_stage_keep = (int)n;
+        }
+        else if (a == "--host-transfers") {
+            const std::string v = nx();
+            if (v == "copy") opts.host_transfers = 0;
+            else if (v == "mapped") opts.host_transfers = 1;
+            else { std::fprintf(stderr, "Unknown --host-transfers '%s' (expected copy or mapped)\n", v.c_str()); return 2; }
+        }
+        else if (a == "--profile") opts.profile_every = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--profile-levels") {
+            opts.profile_levels = nx();
+            if (opts.profile_levels.empty() ||
+                opts.profile_levels.find_first_not_of("123") != std::string::npos) {
+                std::fprintf(stderr, "Unknown --profile-levels '%s' (expected digits 1, 2, 3, e.g. 123)\n", opts.profile_levels.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--profile-out") opts.profile_out = nx();
+        else if (a == "--profile-prefill") opts.profile_prefill = true;
         else if (a == "--cpu-threads") opts.cpu_threads = std::atoi(nx().c_str());
         else if (a == "--temp") temp = std::strtof(nx().c_str(), nullptr);
         else if (a == "--top-p") top_p = std::strtof(nx().c_str(), nullptr);
@@ -609,6 +753,12 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-dir" || a == "--mtp-gguf") { opts.mtp_dir = nx(); opts.load_mtp = true; }
         else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
         else if (a == "--mtp-adaptive") opts.mtp_adaptive = (std::atoi(nx().c_str()) != 0);
+        else if (a == "--mtp-policy") {
+            const std::string v = nx();
+            if (v == "cost") opts.mtp_policy = 1;
+            else if (v == "threshold") opts.mtp_policy = 0;
+            else { std::fprintf(stderr, "Unknown --mtp-policy '%s' (expected cost or threshold)\n", v.c_str()); return 2; }
+        }
         else if (a == "--mtp-sample") opts.mtp_sample = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mmproj") opts.mmproj_path = nx();
         else if (a == "--image") image_path = nx();
@@ -801,6 +951,92 @@ int main(int argc, char** argv) {
     if (prompt_ids.size() > 24) std::fprintf(stderr, " ...");
     std::fprintf(stderr, "\n");
 
+    if (!decode_taps.empty()) {
+        // every position through a one-token forward, so the decode path (expert misses, transfers, staging) is what is
+        // measured, with the same final-norm layout as --dump-taps of a prefill
+        std::FILE* f = std::fopen(decode_taps.c_str(), "wb");
+        if (!f) { std::fprintf(stderr, "ERROR: cannot write --decode-taps %s\n", decode_taps.c_str()); return 1; }
+        eng.reset_state();
+        std::vector<float> h;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < prompt_ids.size(); ++i) {
+            const int tid = prompt_ids[i];
+            if (!eng.forward_tokens(&tid, 1, false, nullptr, nullptr, err) || !eng.read_final_hidden(0, h, err)) {
+                std::fprintf(stderr, "ERROR in --decode-taps at position %zu: %s\n", i, err.c_str());
+                std::fclose(f);
+                return 1;
+            }
+            std::fwrite(h.data(), sizeof(float), h.size(), f);
+        }
+        std::fclose(f);
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[nc] --decode-taps: %zu positions in %.1f s -> %s\n", prompt_ids.size(), s, decode_taps.c_str());
+        return 0;
+    }
+
+    if (stress_reps > 0) {
+        // --stress N. The expert cache changes between runs (promotions), so logits may differ by rounding (KL ~1e-4 measured
+        // across cache states) and greedy tokens may part late; a run is corrupt when its logits are not finite, its first
+        // token differs, or the KL of its last-position distribution against the first run's exceeds 0.05.
+        auto softmax_d = [](const std::vector<float>& lg, std::vector<double>& p) {
+            double mx = -1e300;
+            for (float v : lg) mx = std::max(mx, (double)v);
+            p.resize(lg.size());
+            double s = 0.0;
+            for (size_t i = 0; i < lg.size(); ++i) { p[i] = std::exp((double)lg[i] - mx); s += p[i]; }
+            for (double& v : p) v /= s;
+        };
+        std::vector<double> ref_p;
+        std::vector<int> ref_ids;
+        int bad = 0;
+        for (int rep = 0; rep < stress_reps; ++rep) {
+            eng.reset_state();
+            std::vector<float> lg;
+            int nx_id = 0;
+            const auto s0 = std::chrono::steady_clock::now();
+            if (!eng.forward_tokens(prompt_ids.data(), (int)prompt_ids.size(), true, &lg, &nx_id, err)) {
+                std::fprintf(stderr, "ERROR in prefill (stress run %d): %s\n", rep, err.c_str());
+                return 1;
+            }
+            const double pp_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s0).count();
+            std::vector<int> ids{nx_id};
+            while ((int)ids.size() < gen_n && nx_id != TekkenTokenizer::ID_EOS) {
+                if (!eng.forward_tokens(&nx_id, 1, false, nullptr, &nx_id, err)) {
+                    std::fprintf(stderr, "ERROR in decode (stress run %d): %s\n", rep, err.c_str());
+                    return 1;
+                }
+                ids.push_back(nx_id);
+            }
+            bool finite = true;
+            for (float v : lg) if (!std::isfinite(v)) { finite = false; break; }
+            std::vector<double> p;
+            softmax_d(lg, p);
+            double kl = 0.0;
+            int part = -1;
+            if (rep == 0) {
+                ref_p = p;
+                ref_ids = ids;
+            } else {
+                for (size_t i = 0; i < p.size(); ++i) {
+                    if (ref_p[i] > 0.0) kl += ref_p[i] * (std::log(ref_p[i]) - std::log(std::max(p[i], 1e-300)));
+                }
+                for (size_t i = 0; i < std::min(ids.size(), ref_ids.size()); ++i) {
+                    if (ids[i] != ref_ids[i]) { part = (int)i; break; }
+                }
+            }
+            const bool corrupt = !finite || (rep > 0 && (ids[0] != ref_ids[0] || kl > 0.05));
+            if (corrupt) ++bad;
+            std::string text;
+            for (size_t i = 0; i < std::min<size_t>(ids.size(), 12); ++i) text += tok.decode_token(ids[i], false);
+            for (char& c : text) if (c == '\n' || c == '\r') c = ' ';
+            std::fprintf(stderr, "[stress] run %2d: prefill %.0f ms, first id %d, KL vs run 0 %.2e, tokens part at %d%s | %s\n",
+                         rep, pp_ms, ids[0], kl, part, corrupt ? "  CORRUPT" : "", text.c_str());
+        }
+        std::fprintf(stderr, "[stress] %d of %d runs corrupt\n", bad, stress_reps);
+        eng.print_profile(stderr);
+        return bad ? 3 : 0;
+    }
+
     std::mt19937_64 rng(seed);
     std::vector<float> logits;
     int next_id = 0;
@@ -926,6 +1162,10 @@ int main(int argc, char** argv) {
                  hit_pct, (unsigned long long)(st.vram_expert_hits + st.peer_expert_hits),
                  (unsigned long long)st.total_expert_lookups,
                  (unsigned long long)st.lru_promotions);
+    if (st.promo_waits > 0) {
+        std::fprintf(stderr, "[nc] Exclusive host experts: %llu layer plans waited for an evicted expert's copy back\n",
+                     (unsigned long long)st.promo_waits);
+    }
     if (st.mtp_steps > 0) {
         std::fprintf(stderr, "[nc] MTP: accepted=%llu/%llu (%.1f%%, %.2f tok/step)\n",
                      (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafted,
@@ -938,6 +1178,7 @@ int main(int argc, char** argv) {
                      100.0 * (double)st.lookup_accepted / std::max<double>(1.0, (double)st.lookup_drafted),
                      (double)(st.lookup_accepted + st.lookup_steps) / (double)st.lookup_steps);
     }
+    eng.print_profile(stderr);
     if (st.elastic_borrows > 0 || st.elastic_returns > 0) {
         std::fprintf(stderr, "[nc] Elastic VMM: borrowed=%llu chunks, returned=%llu chunks\n",
                      (unsigned long long)st.elastic_borrows, (unsigned long long)st.elastic_returns);

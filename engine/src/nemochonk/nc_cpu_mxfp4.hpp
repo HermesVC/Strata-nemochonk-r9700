@@ -42,6 +42,26 @@ struct CpuExpertGroup {
     float weight[8]  = {};
 };
 
+// Optional timeline of one CpuMxfp4Pool job for the decode profiler (nc_profile.hpp): steady_clock nanoseconds, 0 = did not
+// happen. Phases: 0 = w1 rows, 1 = w2 rows, 2 = K-quant re-quantization of the intermediate activations.
+// Wake: how a thread was waiting when the job (or phase) arrived: 0 spinning, 1 yielding, 2 asleep, -1 the calling thread.
+struct CpuPoolTrace {
+    static constexpr int kMaxThreads = 32;
+    static constexpr int kPhases = 3;
+    int64_t t_call = 0;                      // start_groups_async (or a synchronous run_groups) entered
+    int64_t t_coord = 0;                     // the coordinator thread picked an asynchronous job up
+    int     coord_wake = -1;
+    int64_t t_phase_begin[kPhases] = {};     // the coordinator released the phase
+    int64_t t_phase_end[kPhases] = {};       // the coordinator saw every worker finish it
+    int64_t t_reduce_end = 0;                // the per-thread partial outputs summed into the output
+    int64_t t_done = 0;                      // an asynchronous job marked done
+    int     n_threads = 0;
+    int64_t thr_begin[kPhases][kMaxThreads] = {};
+    int64_t thr_end[kPhases][kMaxThreads] = {};
+    int     thr_items[kPhases][kMaxThreads] = {};   // work items (row tiles) the thread took
+    int     thr_wake[kPhases][kMaxThreads] = {};
+};
+
 // Backwards-compatible single-token task helper (used by unit tests)
 struct CpuExpertTask {
     const uint8_t* w1_packed = nullptr;
@@ -81,14 +101,18 @@ public:
     int num_threads() const { return num_threads_; }
 
     // Fast grouped execution (1..8 tokens per expert read): supports MXFP4 + K-quants + S4_K + S3_K + S2_K!
+    // trace: optional job timeline (decode profiler); it must stay alive until the call returns.
     void run_groups(const CpuExpertGroup* groups, int n_groups,
                     const float* latent_in_all, float* out_accum, int n_tokens,
-                    int latent_dim, int inter_dim, float clamp_scale);
+                    int latent_dim, int inter_dim, float clamp_scale,
+                    CpuPoolTrace* trace = nullptr);
 
     // Zero-syscall async dispatch on persistent coordinator thread
+    // trace: optional job timeline (decode profiler); it must stay alive until wait_groups_async() returns.
     void start_groups_async(const CpuExpertGroup* groups, int n_groups,
                             const float* latent_in_all, float* out_accum, int n_tokens,
-                            int latent_dim, int inter_dim, float clamp_scale);
+                            int latent_dim, int inter_dim, float clamp_scale,
+                            CpuPoolTrace* trace = nullptr);
     void wait_groups_async();
 
     // Single-task convenience wrapper (unit tests)
@@ -99,7 +123,7 @@ public:
 private:
     void worker_loop(int tid);
     void async_loop();
-    void run_single_range(int tid);
+    void run_single_range(int tid, int wake);   // wake: how the thread waited (CpuPoolTrace), -1 = the caller
 
     int num_threads_ = 1;
     bool use_avx2_ = false;
@@ -133,6 +157,9 @@ private:
     std::atomic<int> phase_{0};
     std::atomic<int> next_work_{0};
 
+    // Decode profiler: the running job's timeline (null when not traced)
+    CpuPoolTrace* trace_ = nullptr;
+
     // Persistent async coordinator thread for GPU/CPU overlap
     std::thread async_thread_;
     std::atomic<uint64_t> async_epoch_{0};
@@ -148,6 +175,7 @@ private:
     int async_latent_dim_ = 768;
     int async_inter_dim_ = 4096;
     float async_clamp_ = 16.0f;
+    CpuPoolTrace* async_trace_ = nullptr;
 };
 
 // Runtime-dispatched single-row MXFP4 dot product (AVX2+FMA -> ARM64 NEON -> scalar)

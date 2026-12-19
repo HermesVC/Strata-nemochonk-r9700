@@ -7,10 +7,15 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <float.h>
+#include <thread>
+#include <vector>
 
 namespace strata::nemochonk {
 
@@ -1489,13 +1494,173 @@ __global__ void k_gdp_recurrence_128x8(
     }
 }
 
+// Sum over a wave of 32 without the LDS crossbar (__shfl_xor is ds_bpermute on AMD, tens of cycles each): DPP row_xmask
+// inside each row of 16 lanes, then permlanex16 across the two rows (gfx12). Every lane gets the sum; the partial sums are
+// those of warp_reduce_sum in another order.
+__device__ __forceinline__ float wave32_sum_fast(float v) {
+#if defined(STRATA_USE_HIP) && defined(__GFX12__)
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xF, 0xF, false));   // row_xmask:1
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xF, 0xF, false));   // row_xmask:2
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xF, 0xF, false));   // row_xmask:4
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xF, 0xF, false));   // row_xmask:8
+    v += __uint_as_float(__builtin_amdgcn_permlanex16(__float_as_uint(v), __float_as_uint(v), 0x76543210u, 0xfedcba98u,
+                                                      false, false));                                  // lane ^ 16
+    return v;
+#else
+    return warp_reduce_sum(v);
+#endif
+}
+
+// One wave per (head, R state rows): lane l owns the key dims 4l..4l+3 of every row, so each dot product over the 128 key dims
+// is the lane's own 4 products plus one butterfly over the wave - no shared memory, no block barrier. The tokens stay
+// strictly sequential (the recurrence); the next token's inputs load while this one computes. Same arithmetic as
+// k_gdp_recurrence_128x8 except the summation order of those dot products (rounding-level differences).
+template <int R, int NHH>
+__global__ void __launch_bounds__(32) k_gdp_recurrence_w32(
+    const __nv_bfloat16* __restrict__ q,          // [T, H, 128]
+    const __nv_bfloat16* __restrict__ k,          // [T, H, n_hh, 128] (hh_outer: [T, n_hh, H, 128])
+    const __nv_bfloat16* __restrict__ v,          // [T, H, n_hh, 64]
+    const __nv_bfloat16* __restrict__ decay_raw,  // [T, H]
+    const __nv_bfloat16* __restrict__ beta_raw,   // [T, H, n_hh]
+    const float* __restrict__ A_log,              // [H]
+    const float* __restrict__ dt_bias,            // [H]
+    float* __restrict__ ssm_state,                // [H, 64, 128]
+    __nv_bfloat16* __restrict__ out,              // [T, H, 64]
+    int T, int H, int n_hh, float decay_lower_bound,
+    float* __restrict__ ssm_hist, bool neg_exp_a_prebaked, bool hh_outer) {
+    static_assert(R % 4 == 0, "rows come in groups of 4 (one 8-byte load of v each)");
+    (void)n_hh;                           // == NHH: a compile-time count keeps the per-step arrays in registers
+    const int h       = blockIdx.x;
+    const int dv_base = blockIdx.y * R;
+    const int lane    = threadIdx.x;      // key dims 4 * lane .. 4 * lane + 3
+
+    float* head_state = ssm_state + (int64_t)h * 64 * 128;
+    float s[R][4];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const float4 st = *reinterpret_cast<const float4*>(head_state + (int64_t)(dv_base + r) * 128 + lane * 4);
+        s[r][0] = st.x; s[r][1] = st.y; s[r][2] = st.z; s[r][3] = st.w;
+    }
+    const float neg_exp_a = neg_exp_a_prebaked ? A_log[h] : -expf(A_log[h]);
+    const float bias_h    = dt_bias[h];
+    const float q_scale   = rsqrtf(128.0f);
+
+    // one token's inputs, raw: loaded a token ahead
+    struct In { __nv_bfloat16 dec; uint2 kq[NHH]; uint2 vv[NHH][R / 4]; __nv_bfloat16 beta[NHH]; uint2 qq; };
+    auto load_in = [&](int t, In& in) {
+        in.dec = decay_raw[(int64_t)t * H + h];
+        #pragma unroll
+        for (int hh = 0; hh < NHH; ++hh) {
+            const int64_t kh_idx = hh_outer ? (((int64_t)t * NHH + hh) * H + h) : ((((int64_t)t * H + h) * NHH) + hh);
+            in.kq[hh] = *reinterpret_cast<const uint2*>(k + kh_idx * 128 + lane * 4);
+            #pragma unroll
+            for (int j = 0; j < R / 4; ++j) in.vv[hh][j] = *reinterpret_cast<const uint2*>(v + kh_idx * 64 + dv_base + 4 * j);
+            in.beta[hh] = beta_raw[kh_idx];
+        }
+        in.qq = *reinterpret_cast<const uint2*>(q + ((int64_t)t * H + h) * 128 + lane * 4);
+    };
+    auto f4 = [](uint2 u, float f[4]) {
+        const float2 a = nc_bf162_to_f32x2_dev(u.x);
+        const float2 b = nc_bf162_to_f32x2_dev(u.y);
+        f[0] = a.x; f[1] = a.y; f[2] = b.x; f[3] = b.y;
+    };
+
+    In cur, nxt;
+    if (T > 0) load_in(0, cur);
+    for (int t = 0; t < T; ++t) {
+        if (t + 1 < T) load_in(t + 1, nxt);
+
+        const float d_in = nc_bf16_to_f32_dev(cur.dec) + bias_h;
+        const float decay_f = expf(fmaxf(neg_exp_a * d_softplus(d_in), decay_lower_bound));
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) s[r][i] *= decay_f;
+        }
+
+        #pragma unroll
+        for (int hh = 0; hh < NHH; ++hh) {
+            float kf[4];
+            f4(cur.kq[hh], kf);
+            float vr[R];
+            #pragma unroll
+            for (int j = 0; j < R / 4; ++j) f4(cur.vv[hh][j], vr + 4 * j);
+            const float beta_f = d_sigmoid(nc_bf16_to_f32_dev(cur.beta[hh]));
+            const float ksq = wave32_sum_fast(kf[0] * kf[0] + kf[1] * kf[1] + kf[2] * kf[2] + kf[3] * kf[3]);
+            const float kinv = rsqrtf(ksq + 1e-6f);
+            float kh[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) kh[i] = kf[i] * kinv;
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float kv_mem = wave32_sum_fast(s[r][0] * kh[0] + s[r][1] * kh[1] + s[r][2] * kh[2] + s[r][3] * kh[3]);
+                const float delta = (vr[r] - kv_mem) * beta_f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) s[r][i] = fmaf(delta, kh[i], s[r][i]);
+            }
+        }
+
+        float qf[4];
+        f4(cur.qq, qf);
+        const float qsq = wave32_sum_fast(qf[0] * qf[0] + qf[1] * qf[1] + qf[2] * qf[2] + qf[3] * qf[3]);
+        const float qinv = rsqrtf(qsq + 1e-6f) * q_scale;
+        float qh[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) qh[i] = qf[i] * qinv;
+        float o_mine = 0.0f;   // lane r keeps row r's output
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float o = wave32_sum_fast(s[r][0] * qh[0] + s[r][1] * qh[1] + s[r][2] * qh[2] + s[r][3] * qh[3]);
+            if (lane == r) o_mine = o;
+        }
+        if (lane < R) out[((int64_t)t * H + h) * 64 + dv_base + lane] = nc_f32_to_bf16_dev(o_mine);
+        if (ssm_hist != nullptr) {
+            float* hist_h = ssm_hist + ((int64_t)t * H + h) * 64 * 128;
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                *reinterpret_cast<float4*>(hist_h + (int64_t)(dv_base + r) * 128 + lane * 4) = make_float4(s[r][0], s[r][1], s[r][2], s[r][3]);
+            }
+        }
+        cur = nxt;
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        *reinterpret_cast<float4*>(head_state + (int64_t)(dv_base + r) * 128 + lane * 4) = make_float4(s[r][0], s[r][1], s[r][2], s[r][3]);
+    }
+}
+
+// NC_GDP_KERNEL=block|wave picks the recurrence kernel: the 4-wave block one or one wave per 4 state rows (default on gfx12);
+// impl >= 0 overrides it (unit tests).
+static int nc_gdp_kernel_choice() {
+    static int choice = -1;
+    if (choice < 0) {
+        const char* e = std::getenv("NC_GDP_KERNEL");
+#if defined(STRATA_USE_HIP)
+        const int dflt = nc_grouped_mxfp4_tc_supported(0) ? 1 : 0;   // measured on RDNA4 (gfx12) only
+#else
+        const int dflt = 0;
+#endif
+        choice = (e && std::strcmp(e, "block") == 0) ? 0 : ((e && std::strcmp(e, "wave") == 0) ? 1 : dflt);
+        if (e && std::strcmp(e, "block") != 0 && std::strcmp(e, "wave") != 0) {
+            std::fprintf(stderr, "[nc] NC_GDP_KERNEL=%s: expected block or wave; using the default\n", e);
+        }
+    }
+    return choice;
+}
+
 void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                        const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
                        const float* A_log, const float* dt_bias,
                        float* ssm_state, __nv_bfloat16* out,
                        int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
-                       float* ssm_hist, bool neg_exp_a_prebaked, bool hh_outer) {
-    (void)dk;
+                       float* ssm_hist, bool neg_exp_a_prebaked, bool hh_outer, int impl) {
+    const int choice = (impl >= 0) ? impl : nc_gdp_kernel_choice();
+    if (dk == 128 && dv == 64 && n_hh == 3 && choice == 1) {
+        k_gdp_recurrence_w32<4, 3><<<dim3(n_heads, dv / 4), 32, 0, stream>>>(
+            q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, n_hh,
+            decay_lower_bound, ssm_hist, neg_exp_a_prebaked, hh_outer);
+        return;
+    }
     dim3 grid(n_heads, dv / 8);
     k_gdp_recurrence_128x8<<<grid, 128, 0, stream>>>(
         q, k, v, decay_raw, beta_raw, A_log, dt_bias, ssm_state, out, T, n_heads, n_hh,
@@ -2337,6 +2502,227 @@ k_mqa_attn_mqa16(const __nv_bfloat16* __restrict__ q,
     }
 }
 
+#if defined(STRATA_USE_HIP)
+// bf16 bits of x, round to nearest even (as nc_f32_to_bf16_dev), for building WMMA fragments
+__device__ __forceinline__ short nc_bf16_bits_rne(float x) {
+    const uint32_t i = __float_as_uint(x);
+    return (short)(((i & 0x7FFFFFFFu) > 0x7F800000u) ? ((i >> 16) | 64u) : ((i + ((i >> 16) & 1u) + 0x7FFFu) >> 16));
+}
+// an int8 as bf16 bits: exact (|x| <= 128 needs 8 bits of mantissa)
+__device__ __forceinline__ short nc_i8_bf16_bits(int8_t x) {
+    return (short)(__float_as_uint((float)x) >> 16);
+}
+
+// Prompt-chunk MQA on RDNA4 BF16 WMMA (head_dim 256, 16 query heads per block, K/V in BF16 or Q8_0). One block = one query
+// token x 16 heads, 4 waves; keys in tiles of 64 (sparse: the token's top-k list, -1 = none; dense: 0..pos).
+//   S = Q K^T: wave w scores keys 16w..16w+15 of the tile (A = Q rows = heads, B = K rows = keys, both with 8 consecutive dims
+//     per lane). Q and the int8 / bf16 keys are exact in bf16 and the products exact in fp32; a Q8_0 key block's scale
+//     multiplies its fp32 partial sum. Then x 1/16 (= 1/sqrt(256), exact).
+//   softmax per head over the tile: max and sum across the 64 keys, the running max / sum rescaled as in the online form.
+//   O += P V: wave w owns output dims 64w..64w+63. A = P (rows = heads, 8 keys per lane), times the key's Q8_0 V-block scale,
+//     split into bf16 hi + lo (~16 bits of mantissa); B = V (int8 or bf16, exact) read from the tile in shared memory.
+// Same math as k_mqa_attn_mqa16 (fp32 scalar, one key at a time); the differences are summation order and the hi/lo
+// split of P, far below the bf16 rounding of the output.
+template <NcKvType KV>
+__global__ void __launch_bounds__(128) k_mqa_attn_wmma(const __nv_bfloat16* __restrict__ q,
+                                                       const void* __restrict__ k_cache,
+                                                       const void* __restrict__ v_cache,
+                                                       const int32_t* __restrict__ sparse_idx,
+                                                       int topk,
+                                                       __nv_bfloat16* __restrict__ out,
+                                                       int pos_start, int n_heads) {
+#if defined(__GFX12__)
+    static_assert(KV == NcKvType::BF16 || KV == NcKvType::Q8_0, "BF16 or Q8_0 K/V");
+    using b8_t = short __attribute__((ext_vector_type(8)));
+    using f8_t = float __attribute__((ext_vector_type(8)));
+    constexpr int TK   = 64;                                   // keys per tile
+    constexpr int ROWB = (KV == NcKvType::BF16) ? 512 : 272;   // bytes per cached K / V row
+    constexpr int RU4  = ROWB / 16;
+    const int n_hg  = n_heads >> 4;
+    const int t     = blockIdx.x / n_hg;
+    const int hg    = blockIdx.x % n_hg;
+    const int tid   = threadIdx.x;
+    const int wid   = tid >> 5;      // 0..3
+    const int lane  = tid & 31;
+    const int l16   = lane & 15;
+    const int khalf = lane >> 4;
+    const int kv_len = sparse_idx ? topk : (pos_start + t + 1);
+    const int32_t* sp_row = sparse_idx ? (sparse_idx + (int64_t)t * topk) : nullptr;
+    const uint8_t* k_bytes = static_cast<const uint8_t*>(k_cache);
+    const uint8_t* v_bytes = static_cast<const uint8_t*>(v_cache);
+
+    __shared__ __align__(16) uint8_t s_v[TK * ROWB];
+    __shared__ __align__(16) uint8_t s_k[(KV == NcKvType::Q8_0) ? TK * ROWB : 16];   // BF16 keys come from global directly
+    __shared__ float s_s[16][TK + 1];
+    __shared__ int   s_pos[TK];
+
+    // Q fragments: head hg * 16 + l16, dims 16 ks + 8 khalf .. + 7
+    b8_t qa[16];
+    {
+        const __nv_bfloat16* qrow = q + ((int64_t)t * n_heads + hg * 16 + l16) * 256 + khalf * 8;
+        #pragma unroll
+        for (int ks = 0; ks < 16; ++ks) qa[ks] = *reinterpret_cast<const b8_t*>(qrow + ks * 16);
+    }
+    f8_t o[4];
+    #pragma unroll
+    for (int n = 0; n < 4; ++n) o[n] = f8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float m_run = -FLT_MAX, l_run = 0.0f;   // of head l16 (lanes l16 and l16 + 16 agree)
+
+    for (int base = 0; base < kv_len; base += TK) {
+        if (tid < TK) {
+            const int i = base + tid;
+            s_pos[tid] = (i < kv_len) ? (sp_row ? sp_row[i] : i) : -1;
+        }
+        __syncthreads();
+        for (int idx = tid; idx < TK * RU4; idx += 128) {
+            const int key = idx / RU4, c = idx - key * RU4;
+            const int p = s_pos[key];
+            const uint4 z = make_uint4(0, 0, 0, 0);
+            reinterpret_cast<uint4*>(s_v + key * ROWB)[c] = (p >= 0) ? reinterpret_cast<const uint4*>(v_bytes + (int64_t)p * ROWB)[c] : z;
+            if constexpr (KV == NcKvType::Q8_0)
+                reinterpret_cast<uint4*>(s_k + key * ROWB)[c] = (p >= 0) ? reinterpret_cast<const uint4*>(k_bytes + (int64_t)p * ROWB)[c] : z;
+        }
+        __syncthreads();
+
+        // scores of keys 16 wid + l16, heads 8 khalf + i
+        const int my_key = 16 * wid + l16;
+        const int my_pos = s_pos[my_key];
+        f8_t sacc = f8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        if constexpr (KV == NcKvType::BF16) {
+            const short* krow = reinterpret_cast<const short*>(k_bytes + (int64_t)(my_pos >= 0 ? my_pos : 0) * ROWB) + khalf * 8;
+            #pragma unroll
+            for (int ks = 0; ks < 16; ++ks) {
+                b8_t kb = *reinterpret_cast<const b8_t*>(krow + ks * 16);
+                if (my_pos < 0) kb = b8_t{0, 0, 0, 0, 0, 0, 0, 0};
+                sacc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(qa[ks], kb, sacc);
+            }
+        } else {
+            const uint8_t* krow = s_k + my_key * ROWB;
+            #pragma unroll
+            for (int blk = 0; blk < 8; ++blk) {
+                f8_t bacc = f8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                #pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    const uint16_t* w = reinterpret_cast<const uint16_t*>(krow + blk * 34 + 2 + half * 16 + khalf * 8);
+                    b8_t kb;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint16_t two = w[j];
+                        kb[2 * j]     = nc_i8_bf16_bits((int8_t)(two & 0xFF));
+                        kb[2 * j + 1] = nc_i8_bf16_bits((int8_t)(two >> 8));
+                    }
+                    bacc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(qa[2 * blk + half], kb, bacc);
+                }
+                const float sc = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(krow + blk * 34)));
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) sacc[i] = fmaf(bacc[i], sc, sacc[i]);
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) s_s[8 * khalf + i][my_key] = sacc[i] * (1.0f / 16.0f);
+        __syncthreads();
+
+        // softmax over the tile for head l16: this lane's keys 16 ks + 8 khalf + j are exactly its P fragments below
+        float sv[4][8];
+        float mx = -FLT_MAX;
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int key = 16 * ks + 8 * khalf + j;
+                const bool valid = s_pos[key] >= 0;
+                sv[ks][j] = valid ? s_s[l16][key] : -FLT_MAX;
+                if (valid) mx = fmaxf(mx, sv[ks][j]);
+            }
+        }
+        mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 16));
+        const float m_new = fmaxf(m_run, mx);
+        const float alpha = (m_run == -FLT_MAX) ? 0.0f : __expf(m_run - m_new);
+        float psum = 0.0f;
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float pv = (s_pos[16 * ks + 8 * khalf + j] >= 0) ? __expf(sv[ks][j] - m_new) : 0.0f;
+                sv[ks][j] = pv;
+                psum += pv;
+            }
+        }
+        psum += __shfl_xor_sync(0xFFFFFFFFu, psum, 16);
+        l_run = fmaf(l_run, alpha, psum);
+        m_run = m_new;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float a = __shfl_sync(0xFFFFFFFFu, alpha, 8 * khalf + i);
+            #pragma unroll
+            for (int n = 0; n < 4; ++n) o[n][i] *= a;
+        }
+
+        // O += P V over the tile's 4 key steps; this wave's dims 64 wid + 16 n + l16
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            b8_t ahi[2], alo[2];   // [V block of the dims (Q8_0: its scale differs), BF16: one]
+            #pragma unroll
+            for (int vb = 0; vb < ((KV == NcKvType::Q8_0) ? 2 : 1); ++vb) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    float x = sv[ks][j];
+                    if constexpr (KV == NcKvType::Q8_0) {
+                        const int key = 16 * ks + 8 * khalf + j;
+                        x *= __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(s_v + key * ROWB + (2 * wid + vb) * 34)));
+                    }
+                    const short hi = nc_bf16_bits_rne(x);
+                    ahi[vb][j] = hi;
+                    alo[vb][j] = nc_bf16_bits_rne(x - __uint_as_float((uint32_t)(uint16_t)hi << 16));
+                }
+            }
+            #pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const int dim = 64 * wid + 16 * n + l16;
+                b8_t vb8;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int key = 16 * ks + 8 * khalf + j;
+                    if constexpr (KV == NcKvType::BF16) {
+                        vb8[j] = *reinterpret_cast<const short*>(s_v + key * ROWB + dim * 2);
+                    } else {
+                        vb8[j] = nc_i8_bf16_bits(*reinterpret_cast<const int8_t*>(s_v + key * ROWB + (dim >> 5) * 34 + 2 + (dim & 31)));
+                    }
+                }
+                const int ab = (KV == NcKvType::Q8_0) ? (n >> 1) : 0;
+                o[n] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ahi[ab], vb8, o[n]);
+                o[n] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(alo[ab], vb8, o[n]);
+            }
+        }
+        __syncthreads();   // the next tile overwrites s_pos, s_v, s_k, s_s
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int head = 8 * khalf + i;
+        const float l = __shfl_sync(0xFFFFFFFFu, l_run, head);
+        const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        __nv_bfloat16* orow = out + ((int64_t)t * n_heads + hg * 16 + head) * 256;
+        #pragma unroll
+        for (int n = 0; n < 4; ++n) orow[64 * wid + 16 * n + l16] = nc_f32_to_bf16_dev(o[n][i] * inv_l);
+    }
+#else
+    (void)q; (void)k_cache; (void)v_cache; (void)sparse_idx; (void)topk; (void)out; (void)pos_start; (void)n_heads;
+#endif
+}
+#endif  // STRATA_USE_HIP
+
+// NC_MQA_KERNEL=old keeps prompt chunks on k_mqa_attn_mqa16; impl >= 0 overrides (unit tests: 0 old, 1 WMMA).
+static bool nc_mqa_wmma_choice(int impl) {
+    if (impl >= 0) return impl == 1;
+    static int choice = -1;
+    if (choice < 0) {
+        const char* e = std::getenv("NC_MQA_KERNEL");
+        choice = (e && std::strcmp(e, "old") == 0) ? 0 : 1;
+    }
+    return choice == 1;
+}
+
 template <NcKvType KV>
 __device__ __forceinline__ float d_load_kv_elem(const void* cache, int kv_pos, int d, int head_dim) {
     if constexpr (KV == NcKvType::BF16) {
@@ -2457,9 +2843,22 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       int pos_start, int T, int n_heads, int head_dim,
                       cudaStream_t stream,
                       uint8_t* out_act_q8,
-                      NcKvType kv_type) {
+                      NcKvType kv_type, int impl) {
     int max_kv = sparse_idx ? topk : (pos_start + T);
     const int K_tot = n_heads * head_dim;
+#if defined(STRATA_USE_HIP)
+    // prompt chunks on RDNA4: the WMMA kernel (k_mqa_attn_wmma); decode, verify windows and drafts keep the kernels below
+    if (head_dim == 256 && (n_heads & 15) == 0 && T > 16 && (kv_type == NcKvType::BF16 || kv_type == NcKvType::Q8_0) &&
+        nc_grouped_mxfp4_tc_supported(0) && nc_mqa_wmma_choice(impl)) {
+        const dim3 grid(T * (n_heads >> 4));
+        if (kv_type == NcKvType::BF16) {
+            k_mqa_attn_wmma<NcKvType::BF16><<<grid, 128, 0, stream>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads);
+        } else {
+            k_mqa_attn_wmma<NcKvType::Q8_0><<<grid, 128, 0, stream>>>(q, k_cache, v_cache, sparse_idx, topk, out, pos_start, n_heads);
+        }
+        return;
+    }
+#endif
     if (head_dim == 256 && (n_heads & 15) == 0) {
         int n_splits = 1;
         if (T == 1 && max_kv >= 512) n_splits = 32;
@@ -3916,6 +4315,196 @@ __device__ __forceinline__ uint64_t nc_globaltimer_ns() {
     return t;
 #else
     return 0ULL;
+#endif
+}
+
+// Decode profiler clock (nc_profile.hpp): one thread writes the GPU's constant-rate clock. A kernel on an in-order stream
+// starts only after the work before it finished, so consecutive stamps bracket that work (events on HIP/Windows do not:
+// their timestamps can come before the preceding kernel ends).
+__global__ void k_nc_prof_stamp(unsigned long long* dst) {
+#if defined(__HIP_PLATFORM_AMD__)
+    *dst = (unsigned long long)wall_clock64();
+#elif defined(__CUDA_ARCH__)
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    *dst = t;
+#endif
+}
+
+void nc_prof_stamp(unsigned long long* dst, cudaStream_t stream) {
+    k_nc_prof_stamp<<<1, 1, 0, stream>>>(dst);
+}
+
+// nc_copy_segments: one block; 16-byte words when a segment allows it, bytes otherwise; then the optional sequence word, after
+// a system-scope fence by every thread, so the host that sees the word also sees every byte copied before it.
+__global__ void __launch_bounds__(256) k_copy_segments(NcCopySegs c, unsigned int* flag, unsigned int seq) {
+    for (int i = 0; i < c.n; ++i) {
+        const NcCopySeg s = c.seg[i];
+        const uintptr_t align = (uintptr_t)s.src | (uintptr_t)s.dst | (uintptr_t)s.bytes;
+        if ((align & 15u) == 0) {
+            const uint4* a = static_cast<const uint4*>(s.src);
+            uint4* b = static_cast<uint4*>(s.dst);
+            for (uint32_t j = threadIdx.x; j < s.bytes / 16u; j += blockDim.x) b[j] = a[j];
+        } else {
+            const uint8_t* a = static_cast<const uint8_t*>(s.src);
+            uint8_t* b = static_cast<uint8_t*>(s.dst);
+            for (uint32_t j = threadIdx.x; j < s.bytes; j += blockDim.x) b[j] = a[j];
+        }
+    }
+    if (flag) {
+        __threadfence_system();
+        __syncthreads();
+        if (threadIdx.x == 0) *reinterpret_cast<volatile unsigned int*>(flag) = seq;
+    }
+}
+
+void nc_copy_segments(const NcCopySegs& segs, cudaStream_t stream, unsigned int* flag, unsigned int seq) {
+    if (segs.n <= 0 && !flag) return;
+    k_copy_segments<<<1, 256, 0, stream>>>(segs, flag, seq);
+}
+
+// --microbench-copies: GPU-timeline cost of the small transfers and markers a decode step queues on its compute stream,
+// alone and while another stream keeps the copy engine busy with expert-sized host-to-device copies (LRU promotions).
+__global__ void k_mb_touch(float* p) {
+    if (threadIdx.x == 0) p[0] += 1.0f;
+}
+
+__global__ void k_mb_copy(const float* __restrict__ src, float* __restrict__ dst, int n) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+}
+
+int nc_microbench_small_copies(int dev) {
+    cudaSetDevice(dev);
+    const double ns_tick = nc_prof_clock_ns_per_tick(dev);
+    if (ns_tick <= 0.0) { std::fprintf(stderr, "[mb] no device clock\n"); return 1; }
+    const int n_small = 800;                       // floats: the router readback / CPU expert output of one token (3.2 KB)
+    const size_t small_b = (size_t)n_small * sizeof(float);
+    const size_t big_b = 3342336;                  // one MXFP4 expert of the model (w1 + w2 + scales)
+    const int n_big = 8, reps = 200;
+    cudaStream_t s = nullptr, c = nullptr;
+    cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
+    cudaStreamCreateWithFlags(&c, cudaStreamNonBlocking);
+    float *d_a = nullptr, *d_b = nullptr, *h_pin = nullptr, *h_map = nullptr, *d_map = nullptr;
+    uint8_t *h_big = nullptr, *d_big = nullptr;
+    unsigned long long* d_st = nullptr;
+    cudaMalloc(reinterpret_cast<void**>(&d_a), 1 << 20);
+    cudaMalloc(reinterpret_cast<void**>(&d_b), 1 << 20);
+    cudaMallocHost(reinterpret_cast<void**>(&h_pin), 1 << 16);
+    cudaHostAlloc(reinterpret_cast<void**>(&h_map), 1 << 16, cudaHostAllocMapped);
+    cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_map), h_map, 0);
+    cudaMallocHost(reinterpret_cast<void**>(&h_big), big_b * n_big);
+    cudaMalloc(reinterpret_cast<void**>(&d_big), big_b * n_big);
+    cudaMalloc(reinterpret_cast<void**>(&d_st), sizeof(unsigned long long) * 2 * reps);
+    std::memset(h_pin, 0, 1 << 16);
+    std::memset(h_map, 0, 1 << 16);
+    cudaMemset(d_a, 0, 1 << 20);
+    cudaEvent_t ev_t = nullptr, ev_nt = nullptr;
+    cudaEventCreate(&ev_t);
+    cudaEventCreateWithFlags(&ev_nt, cudaEventDisableTiming);
+    if (cudaGetLastError() != cudaSuccess || !d_a || !d_b || !h_pin || !h_map || !d_map || !h_big || !d_big || !d_st) {
+        std::fprintf(stderr, "[mb] allocation failed\n");
+        return 1;
+    }
+    struct Op { const char* name; int kind; };
+    const Op ops[] = {
+        {"nothing (stamp to stamp)", 0}, {"tiny kernel (1 block)", 1}, {"H2D 3.2 KB from pinned", 2},
+        {"D2H 3.2 KB to pinned", 3}, {"memset 3.2 KB", 4}, {"D2D 3.2 KB", 5}, {"event record (timing)", 6},
+        {"event record (no timing)", 7}, {"kernel reads 3.2 KB of mapped host memory", 8},
+        {"kernel writes 3.2 KB to mapped host memory", 9}};
+    auto run_op = [&](int kind) {
+        switch (kind) {
+            case 1: k_mb_touch<<<1, 32, 0, s>>>(d_a); break;
+            case 2: cudaMemcpyAsync(d_a, h_pin, small_b, cudaMemcpyHostToDevice, s); break;
+            case 3: cudaMemcpyAsync(h_pin, d_a, small_b, cudaMemcpyDeviceToHost, s); break;
+            case 4: cudaMemsetAsync(d_b, 0, small_b, s); break;
+            case 5: cudaMemcpyAsync(d_b, d_a, small_b, cudaMemcpyDeviceToDevice, s); break;
+            case 6: cudaEventRecord(ev_t, s); break;
+            case 7: cudaEventRecord(ev_nt, s); break;
+            case 8: k_mb_copy<<<1, 256, 0, s>>>(d_map, d_b, n_small); break;
+            case 9: k_mb_copy<<<1, 256, 0, s>>>(d_a, d_map + 4096, n_small); break;
+            default: break;
+        }
+    };
+    std::vector<unsigned long long> st((size_t)2 * reps);
+    auto med = [](std::vector<double> v, double p) {
+        std::sort(v.begin(), v.end());
+        return v.empty() ? 0.0 : v[std::min(v.size() - 1, (size_t)(p * (double)(v.size() - 1) + 0.5))];
+    };
+    // third condition: 6 CPU threads stream a 512 MB buffer (what the CPU expert pool does to DRAM during a decode step)
+    std::vector<uint8_t> dram((size_t)512 << 20, 1);
+    std::atomic<bool> load_on{false}, load_stop{false};
+    std::vector<std::thread> loaders;
+    for (int t = 0; t < 6; ++t) {
+        loaders.emplace_back([&, t]() {
+            volatile uint64_t sink = 0;
+            const size_t per = dram.size() / 6 / 8;
+            const uint64_t* p = reinterpret_cast<const uint64_t*>(dram.data()) + (size_t)t * per;
+            while (!load_stop.load()) {
+                if (!load_on.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); continue; }   // off: no CPU load
+                uint64_t s0 = 0;
+                for (size_t i = 0; i < per && load_on.load(std::memory_order_relaxed); i += 8) s0 += p[i];
+                sink = sink + s0;
+            }
+        });
+    }
+    std::fprintf(stderr, "[mb] GPU-timeline cost on the compute stream (us; stamp to stamp, median / p90), host enqueue (us, median)\n");
+    std::fprintf(stderr, "[mb] %-44s %17s %25s %22s %13s\n", "", "idle copy engine", "copy engine busy (3.3 MB)",
+                 "6 CPU threads on DRAM", "host enqueue");
+    for (const auto& op : ops) {
+        double res[3][2] = {};
+        std::vector<double> host_us;
+        for (int bg = 0; bg < 3; ++bg) {
+            cudaStreamSynchronize(s);
+            cudaStreamSynchronize(c);
+            load_on.store(bg == 2);
+            if (bg == 2) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (bg == 1) {   // ~120 expert copies (~16 ms at 25 GB/s) keep the engine busy through the measurement
+                for (int i = 0; i < 120; ++i) {
+                    cudaMemcpyAsync(d_big + (size_t)(i % n_big) * big_b, h_big + (size_t)(i % n_big) * big_b, big_b,
+                                    cudaMemcpyHostToDevice, c);
+                }
+            }
+            for (int r = 0; r < reps; ++r) {
+                nc_prof_stamp(d_st + 2 * r, s);
+                const auto h0 = std::chrono::steady_clock::now();
+                run_op(op.kind);
+                const auto h1 = std::chrono::steady_clock::now();
+                if (!bg) host_us.push_back(std::chrono::duration<double, std::micro>(h1 - h0).count());
+                nc_prof_stamp(d_st + 2 * r + 1, s);
+            }
+            cudaStreamSynchronize(s);
+            cudaMemcpy(st.data(), d_st, sizeof(unsigned long long) * 2 * reps, cudaMemcpyDeviceToHost);
+            std::vector<double> d;
+            for (int r = 10; r < reps; ++r) d.push_back((double)(int64_t)(st[2 * r + 1] - st[2 * r]) * ns_tick * 1e-3);
+            res[bg][0] = med(d, 0.5);
+            res[bg][1] = med(d, 0.9);
+        }
+        cudaStreamSynchronize(c);
+        load_on.store(false);
+        std::fprintf(stderr, "[mb] %-44s %8.1f / %6.1f %12.1f / %10.1f %11.1f / %8.1f %13.1f\n", op.name, res[0][0], res[0][1],
+                     res[1][0], res[1][1], res[2][0], res[2][1], med(host_us, 0.5));
+    }
+    load_stop.store(true);
+    for (auto& t : loaders) t.join();
+    const cudaError_t e = cudaGetLastError();
+    std::fprintf(stderr, "[mb] %s\n", e == cudaSuccess ? "done" : cudaGetErrorString(e));
+    cudaFree(d_a); cudaFree(d_b); cudaFreeHost(h_pin); cudaFreeHost(h_map); cudaFreeHost(h_big); cudaFree(d_big); cudaFree(d_st);
+    cudaEventDestroy(ev_t); cudaEventDestroy(ev_nt);
+    cudaStreamDestroy(s); cudaStreamDestroy(c);
+    return e == cudaSuccess ? 0 : 1;
+}
+
+double nc_prof_clock_ns_per_tick(int dev) {
+#if defined(__HIP_PLATFORM_AMD__)
+    int khz = 0;
+    if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev) != hipSuccess || khz <= 0) {
+        (void)hipGetLastError();
+        return 0.0;
+    }
+    return 1.0e6 / (double)khz;
+#else
+    (void)dev;
+    return 1.0;   // %globaltimer counts nanoseconds
 #endif
 }
 

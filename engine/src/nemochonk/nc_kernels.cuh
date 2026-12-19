@@ -20,6 +20,31 @@ bool nc_device_has_bf16_tc(int dev_id);
 bool nc_grouped_mxfp4_tc_supported(int sm_version);
 int  nc_device_sm_version(int dev_id);
 
+// Decode profiler clock (nc_profile.hpp): queue a one-thread kernel that writes the GPU clock to *dst (device memory) once
+// the work queued before it on `stream` has finished; nanoseconds per clock tick of device `dev` (0 = no clock).
+void nc_prof_stamp(unsigned long long* dst, cudaStream_t stream);
+double nc_prof_clock_ns_per_tick(int dev);
+// Up to four byte copies done by one small kernel on `stream`, between any device-accessible memory (device buffers, mapped
+// pinned host memory). Used instead of cudaMemcpyAsync for the small per-layer transfers of decode-sized forwards: on the
+// R9700 under Windows a 3.2 KB host<->device memcpy costs ~100-110 us of the GPU timeline, this kernel ~3-5 us.
+// With flag != nullptr the kernel then fences system-wide and writes `seq` to *flag (mapped host memory the host polls).
+struct NcCopySeg {
+    const void* src = nullptr;
+    void* dst = nullptr;
+    uint32_t bytes = 0;
+};
+struct NcCopySegs {
+    static constexpr int kMax = 4;
+    NcCopySeg seg[kMax];
+    int n = 0;
+    void add(const void* src, void* dst, size_t bytes) { seg[n++] = NcCopySeg{src, dst, (uint32_t)bytes}; }
+};
+void nc_copy_segments(const NcCopySegs& segs, cudaStream_t stream, unsigned int* flag = nullptr, unsigned int seq = 0);
+
+// --microbench-copies: prints the GPU-timeline cost of small copies, memsets, event records and mapped-memory kernels on
+// device `dev`, alone and next to expert-sized copies on another stream. Returns 0 on success.
+int nc_microbench_small_copies(int dev);
+
 // Decode Q8_1 activation image geometry (16-byte aligned: int8 q[K], float d[K/32], float s[K/32])
 inline size_t nc_act_img_dsz(int K) noexcept {
     return ((((size_t)(K >> 5)) * 4u) + 15u) & ~size_t(15);
@@ -182,7 +207,8 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
                        const float* A_log, const float* dt_bias,
                        float* ssm_state, __nv_bfloat16* out,
                        int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
-                       float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false);
+                       float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false,
+                       int impl = -1);   // -1: NC_GDP_KERNEL (default wave), 0 block, 1 wave
 
 void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
                          const __nv_bfloat16* w, __nv_bfloat16* out,
@@ -237,7 +263,8 @@ void nc_mqa_attention(const __nv_bfloat16* q,
                       int pos_start, int T, int n_heads, int head_dim,
                       cudaStream_t stream,
                       uint8_t* out_act_q8 = nullptr,
-                      NcKvType kv_type = NcKvType::BF16);
+                      NcKvType kv_type = NcKvType::BF16,
+                      int impl = -1);   // -1: NC_MQA_KERNEL (prompt chunks on RDNA4 WMMA unless "old"), 0 old, 1 WMMA
 
 // ---- Latent Shortcut MoE Router & Native CUDA MXFP4 / K-Quant / Strata S_K Routed Experts ----
 void nc_moe_router_topk(const float* router_logits, const float* router_biases,

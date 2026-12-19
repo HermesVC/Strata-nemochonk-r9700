@@ -39,34 +39,27 @@ inline int nc_argmax_logits(const float* logits, int V) {
     return best;
 }
 
-inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams& sp, NcSamplingDist& d) {
+// The sampler's distribution from the tokens that pass the min_p cut (logit >= max + temp * log(min_p), all tokens when
+// min_p is not in (0, 1)) - from a full logit row (nc_sampling_dist) or from candidates a GPU filter already cut
+// (nc_filter_logits_f32): both give the same distribution. Ties in logit are ordered by token id.
+// cands: (logit, id) pairs, any order (sorted here); max_l: the row's maximum logit; argmax_id: the row's argmax.
+inline void nc_sampling_dist_from_cands(std::vector<std::pair<float, int>>& cands, float max_l, int argmax_id,
+                                        const NcSamplingParams& sp, NcSamplingDist& d) {
     d.ids.clear();
     d.w.clear();
     d.total = 0.0;
     d.greedy = false;
-    auto set_greedy = [&]() {
-        d.ids.assign(1, nc_argmax_logits(logits, V));
+    if (sp.temp <= 0.0f || cands.empty()) {
+        d.ids.assign(1, argmax_id);
         d.w.assign(1, 1.0);
         d.total = 1.0;
         d.greedy = true;
-    };
-    if (sp.temp <= 0.0f) { set_greedy(); return; }
-
-    float max_l = logits[0];
-    for (int i = 1; i < V; ++i) if (logits[i] > max_l) max_l = logits[i];
-    const float inv_t = 1.0f / sp.temp;
-
-    // Pre-filter candidates using min_p in log-space for fast O(V) sampling over the 262k vocab
-    float min_logit_cut = -1e30f;
-    if (sp.min_p > 0.0f && sp.min_p < 1.0f) min_logit_cut = max_l + sp.temp * std::log(sp.min_p);
-    std::vector<std::pair<float, int>> cands;
-    cands.reserve(4096);
-    for (int i = 0; i < V; ++i) {
-        if (logits[i] >= min_logit_cut) cands.push_back({logits[i], i});
+        return;
     }
-    if (cands.empty()) { set_greedy(); return; }
-
-    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    const float inv_t = 1.0f / sp.temp;
+    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) {
+        return a.first > b.first || (a.first == b.first && a.second < b.second);
+    });
     if (sp.top_k > 0 && (int)cands.size() > sp.top_k) cands.resize((size_t)sp.top_k);
 
     double sum = 0.0;
@@ -93,6 +86,25 @@ inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams&
         d.w[i] = probs[i];
         d.total += probs[i];
     }
+}
+
+// The cut of the min_p pre-filter for a row whose maximum logit is max_l (-1e30: no cut). The GPU filter
+// (nc_filter_logits_f32) computes the same float expression.
+inline float nc_min_p_cut(float max_l, const NcSamplingParams& sp) {
+    return (sp.min_p > 0.0f && sp.min_p < 1.0f) ? max_l + sp.temp * std::log(sp.min_p) : -1e30f;
+}
+
+inline void nc_sampling_dist(const float* logits, int V, const NcSamplingParams& sp, NcSamplingDist& d) {
+    const int am = nc_argmax_logits(logits, V);
+    std::vector<std::pair<float, int>> cands;
+    if (sp.temp > 0.0f) {
+        const float cut = nc_min_p_cut(logits[am], sp);
+        cands.reserve(4096);
+        for (int i = 0; i < V; ++i) {
+            if (logits[i] >= cut) cands.push_back({logits[i], i});
+        }
+    }
+    nc_sampling_dist_from_cands(cands, logits[am], am, sp, d);
 }
 
 inline int nc_sample_dist(const NcSamplingDist& d, std::mt19937_64& rng) {
@@ -144,29 +156,37 @@ inline int nc_spec_accept_or_resample(const NcSamplingDist& d, int draft, std::m
     return last;
 }
 
-// Verifies a chain of deterministic drafts by speculative sampling. target_logits(i) returns the target model's
-// logits (V floats) for the position that follows drafts[0..i), for i = 0..drafts.size(), or nullptr on failure.
-// Appends the accepted drafts to out_tokens, then the replacement for the first rejected draft or, when every draft
-// was accepted, a bonus token sampled from the last position. Returns the number of accepted drafts, -1 on failure.
-template <class TargetLogitsFn>
-inline int nc_spec_verify_drafts(const std::vector<int>& drafts, int V, const NcSamplingParams& sp,
-                                 TargetLogitsFn&& target_logits, std::mt19937_64& rng, std::vector<int>& out_tokens) {
+// Verifies a chain of deterministic drafts by speculative sampling. target_dist(i, d) fills d with the target model's
+// sampling distribution for the position that follows drafts[0..i), for i = 0..drafts.size(), and returns false on
+// failure. Appends the accepted drafts to out_tokens, then the replacement for the first rejected draft or, when every
+// draft was accepted, a bonus token sampled from the last position. Returns the number of accepted drafts, -1 on failure.
+template <class TargetDistFn>
+inline int nc_spec_verify_drafts_dist(const std::vector<int>& drafts, TargetDistFn&& target_dist, std::mt19937_64& rng,
+                                      std::vector<int>& out_tokens) {
     NcSamplingDist d;
     int accepted = 0;
     for (size_t i = 0; i < drafts.size(); ++i) {
-        const float* lg = target_logits((int)i);
-        if (!lg) return -1;
-        nc_sampling_dist(lg, V, sp, d);
+        if (!target_dist((int)i, d)) return -1;
         bool ok = false;
         out_tokens.push_back(nc_spec_accept_or_resample(d, drafts[i], rng, ok));
         if (!ok) return accepted;
         ++accepted;
     }
-    const float* lg = target_logits((int)drafts.size());
-    if (!lg) return -1;
-    nc_sampling_dist(lg, V, sp, d);
+    if (!target_dist((int)drafts.size(), d)) return -1;
     out_tokens.push_back(nc_sample_dist(d, rng));
     return accepted;
+}
+
+// The same from full logit rows: target_logits(i) returns V floats, or nullptr on failure.
+template <class TargetLogitsFn>
+inline int nc_spec_verify_drafts(const std::vector<int>& drafts, int V, const NcSamplingParams& sp,
+                                 TargetLogitsFn&& target_logits, std::mt19937_64& rng, std::vector<int>& out_tokens) {
+    return nc_spec_verify_drafts_dist(drafts, [&](int i, NcSamplingDist& d) {
+        const float* lg = target_logits(i);
+        if (!lg) return false;
+        nc_sampling_dist(lg, V, sp, d);
+        return true;
+    }, rng, out_tokens);
 }
 
 }  // namespace strata::nemochonk

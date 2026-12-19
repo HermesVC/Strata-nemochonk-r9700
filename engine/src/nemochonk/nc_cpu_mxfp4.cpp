@@ -36,6 +36,12 @@ static inline void cpu_relax() noexcept {
 #endif
 }
 
+// The decode profiler's clock (NcProfiler::now in nc_profile.hpp): steady_clock nanoseconds.
+static inline int64_t pool_now_ns() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 bool nc_cpu_has_avx2() noexcept {
 #if defined(NC_HAVE_AVX2_TU)
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
@@ -916,6 +922,7 @@ void CpuMxfp4Pool::async_loop() {
     uint64_t seen = 0;
     while (true) {
         uint64_t cur = async_epoch_.load(std::memory_order_acquire);
+        int wake = 0;   // 0 spinning, 1 yielding, 2 asleep (CpuPoolTrace::coord_wake)
         if (cur == seen) {
             bool woke = false;
             for (int spin = 0; spin < 2000; ++spin) {
@@ -924,6 +931,7 @@ void CpuMxfp4Pool::async_loop() {
                 cpu_relax();
             }
             if (!woke && !stop_.load(std::memory_order_acquire)) {
+                wake = 1;
                 const auto yield_start = std::chrono::steady_clock::now();
                 for (int y = 0; ; ++y) {
                     std::this_thread::yield();
@@ -938,6 +946,7 @@ void CpuMxfp4Pool::async_loop() {
             }
             if (!woke) {
                 if (stop_.load(std::memory_order_acquire)) break;
+                wake = 2;
                 std::unique_lock<std::mutex> lk(async_mu_);
                 async_sleeping_.fetch_add(1, std::memory_order_seq_cst);
                 async_cv_.wait(lk, [&]() {
@@ -951,19 +960,28 @@ void CpuMxfp4Pool::async_loop() {
         }
         seen = cur;
         if (stop_.load(std::memory_order_acquire)) break;
+        CpuPoolTrace* tr = async_trace_;
+        if (tr) {
+            tr->t_coord = pool_now_ns();
+            tr->coord_wake = wake;
+        }
         run_groups(async_groups_, async_n_groups_, async_latent_all_, async_out_,
-                   async_n_tokens_, async_latent_dim_, async_inter_dim_, async_clamp_);
+                   async_n_tokens_, async_latent_dim_, async_inter_dim_, async_clamp_, tr);
+        if (tr) tr->t_done = pool_now_ns();
         async_done_.store(true, std::memory_order_release);
     }
 }
 
 void CpuMxfp4Pool::start_groups_async(const CpuExpertGroup* groups, int n_groups,
                                       const float* latent_in_all, float* out_accum, int n_tokens,
-                                      int latent_dim, int inter_dim, float clamp_scale) {
+                                      int latent_dim, int inter_dim, float clamp_scale,
+                                      CpuPoolTrace* trace) {
     if (n_groups <= 0) {
         async_done_.store(true, std::memory_order_release);
         return;
     }
+    if (trace) trace->t_call = pool_now_ns();
+    async_trace_ = trace;
     async_groups_ = groups;
     async_n_groups_ = n_groups;
     async_latent_all_ = latent_in_all;
@@ -994,6 +1012,7 @@ void CpuMxfp4Pool::worker_loop(int tid) {
     uint64_t seen = 0;
     while (true) {
         uint64_t cur = epoch_.load(std::memory_order_acquire);
+        int wake = 0;   // 0 spinning, 1 yielding, 2 asleep (CpuPoolTrace::thr_wake)
         if (cur == seen) {
             bool woke = false;
             for (int spin = 0; spin < 2000; ++spin) {
@@ -1002,6 +1021,7 @@ void CpuMxfp4Pool::worker_loop(int tid) {
                 cpu_relax();
             }
             if (!woke && !stop_.load(std::memory_order_acquire)) {
+                wake = 1;
                 const auto yield_start = std::chrono::steady_clock::now();
                 for (int y = 0; ; ++y) {
                     std::this_thread::yield();
@@ -1016,6 +1036,7 @@ void CpuMxfp4Pool::worker_loop(int tid) {
             }
             if (!woke) {
                 if (stop_.load(std::memory_order_acquire)) break;
+                wake = 2;
                 std::unique_lock<std::mutex> lk(worker_mu_);
                 sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
                 worker_cv_.wait(lk, [&]() {
@@ -1029,13 +1050,28 @@ void CpuMxfp4Pool::worker_loop(int tid) {
         }
         seen = cur;
         if (stop_.load(std::memory_order_acquire)) break;
-        run_single_range(tid);
+        run_single_range(tid, wake);
         done_count_.fetch_add(1, std::memory_order_release);
     }
 }
 
-void CpuMxfp4Pool::run_single_range(int tid) {
+void CpuMxfp4Pool::run_single_range(int tid, int wake) {
     const int p = phase_.load(std::memory_order_relaxed);
+    // Decode profiler: this thread's part of the phase (trace_ is published before the epoch that released the phase)
+    CpuPoolTrace* const tr = trace_;
+    const int tr_ph = (p == 0) ? 0 : (p == 2 ? 2 : 1);
+    const int64_t tr_begin = tr ? pool_now_ns() : 0;
+    int tr_items = 0;
+    struct TraceEnd {
+        CpuPoolTrace* tr; int ph; int tid; int64_t begin; const int& items; int wake;
+        ~TraceEnd() {
+            if (!tr || tid >= CpuPoolTrace::kMaxThreads) return;
+            tr->thr_begin[ph][tid] = begin;
+            tr->thr_end[ph][tid] = pool_now_ns();
+            tr->thr_items[ph][tid] = items;
+            tr->thr_wake[ph][tid] = wake;
+        }
+    } tr_end{tr, tr_ph, tid, tr_begin, tr_items, wake};
     const int n_groups = cur_n_groups_;
     const int H = cur_latent_dim_;
     const int I = cur_inter_dim_;
@@ -1055,6 +1091,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
         while (true) {
             int w = next_work_.fetch_add(1, std::memory_order_relaxed);
             if (w >= total_work) break;
+            ++tr_items;
             int g_i = w / tiles_per_grp;
             int r0  = (w % tiles_per_grp) * TILE;
             int r1  = std::min(r0 + TILE, I);
@@ -1152,6 +1189,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
         while (true) {
             int idx = next_work_.fetch_add(1, std::memory_order_relaxed);
             if (idx >= cur_total_group_toks_) break;
+            ++tr_items;
             nc_quant_f32_to_q8_1_cpu(
                 inter_buf_.data() + static_cast<size_t>(idx) * I,
                 kq_inter_q8_.data() + static_cast<size_t>(idx) * kq_per_I, I);
@@ -1171,6 +1209,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
         while (true) {
             int w = next_work_.fetch_add(1, std::memory_order_relaxed);
             if (w >= total_work) break;
+            ++tr_items;
             int g_i = w / tiles_per_grp;
             int r0  = (w % tiles_per_grp) * TILE;
             int r1  = std::min(r0 + TILE, H);
@@ -1272,8 +1311,14 @@ void CpuMxfp4Pool::run_single_range(int tid) {
 
 void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
                               const float* latent_in_all, float* out_accum, int n_tokens,
-                              int latent_dim, int inter_dim, float clamp_scale) {
+                              int latent_dim, int inter_dim, float clamp_scale,
+                              CpuPoolTrace* trace) {
     if (n_groups <= 0) return;
+    if (trace) {
+        trace->n_threads = num_threads_;
+        if (trace->t_call == 0) trace->t_call = pool_now_ns();   // a synchronous job
+    }
+    trace_ = trace;   // published to the workers by the epoch increment of the first phase
     cur_groups_ = groups;
     cur_n_groups_ = n_groups;
     cur_latent_all_ = latent_in_all;
@@ -1322,6 +1367,8 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
     if (tls_out_.size() < need_tls) tls_out_.resize(need_tls);
 
     auto run_phase = [&](int ph) {
+        const int tr_ph = (ph == 0) ? 0 : (ph == 2 ? 2 : 1);
+        if (trace) trace->t_phase_begin[tr_ph] = pool_now_ns();
         phase_.store(ph, std::memory_order_relaxed);
         next_work_.store(0, std::memory_order_relaxed);
         done_count_.store(0, std::memory_order_release);
@@ -1332,10 +1379,11 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
                 worker_cv_.notify_all();
             }
         }
-        run_single_range(0);
+        run_single_range(0, -1);
         while (done_count_.load(std::memory_order_acquire) < num_threads_ - 1) {
             cpu_relax();
         }
+        if (trace) trace->t_phase_end[tr_ph] = pool_now_ns();
     };
 
     run_phase(0);
@@ -1357,6 +1405,8 @@ void CpuMxfp4Pool::run_groups(const CpuExpertGroup* groups, int n_groups,
         const float* src = tls_out_.data() + static_cast<size_t>(t) * out_elems;
         for (size_t i = 0; i < out_elems; ++i) out_accum[i] += src[i];
     }
+    if (trace) trace->t_reduce_end = pool_now_ns();
+    trace_ = nullptr;
 }
 
 void CpuMxfp4Pool::run_tasks(const CpuExpertTask* tasks, int n_tasks,

@@ -1,6 +1,8 @@
 // engine/src/nemochonk/nc_engine.hpp - Native Strata multi-GPU + hybrid CPU/GPU engine for Mistral 5 NemoChonk-Nano-95B-A7B.
 #pragma once
 
+#include <cstdio>
+
 #include "nc_config.hpp"
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_kernels.cuh"
@@ -32,6 +34,8 @@ struct NcEngineOpts {
     double vram_experts_cap_gib = -1.0; // <0 = use all remaining VRAM after dense+KV+scratch
     int cpu_threads = 0;                // 0 = auto
     int promote_thresh = 3;             // dynamic LRU promote threshold during decode (0 = off/static)
+    bool host_experts_exclusive = true; // --host-experts exclusive|full: host RAM holds only the experts not in VRAM (an
+                                        // evicted expert is copied back from its VRAM slot) instead of a copy of every expert
     std::string expert_profile = "auto"; // --expert-profile PATH|auto|off: hot-expert preloading profile
     bool shortcut_overlap = true;       // overlap CPU cold experts with GPU mixer + shared + hot experts
 #if defined(STRATA_USE_HIP)
@@ -43,7 +47,10 @@ struct NcEngineOpts {
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
     std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true
-    bool mtp_adaptive = true;           // --mtp-adaptive 0|1: dynamically adapt draft depth to acceptance EMA
+    bool mtp_adaptive = true;           // --mtp-adaptive 0|1: adapt the draft depth (--mtp-policy says how)
+    int mtp_policy = -1;                // --mtp-policy cost|threshold: adaptive depth by expected tokens per millisecond
+                                        // (measured step times, per-position acceptance) or by acceptance-EMA thresholds;
+                                        // -1 = cost on RDNA4 (gfx12, where it was measured), threshold elsewhere
     bool mtp_sample = true;             // also draft for temperature > 0 (exact speculative sampling, step_mtp_sample)
     int lookup_min_match = 0;           // --lookup N: suffix-lookup min match (0 = off, 3 = recommended)
     int lookup_max_t = 5;               // --lookup-max-t N: max suffix-lookup draft tokens (1..5)
@@ -53,6 +60,14 @@ struct NcEngineOpts {
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
+    int profile_every = 0;              // --profile N: decode profiler (nc_profile.hpp), trace every Nth unit / MTP step; 0 = off
+    std::string profile_levels = "123"; // --profile-levels: detail levels the traced units cycle through (1 blocks, 2 phases, 3 steps)
+    std::string profile_out;            // --profile-out DIR: raw CSV trace (empty: summary only)
+    bool profile_prefill = false;       // --profile-prefill: also trace prompt chunks (every chunk; copy stream stamps at level 3)
+    int window_stage_keep = 2;          // --window-stage N: a decode window's layer keeps N missing experts on the CPU and
+                                        // copies the rest over PCIe to the GPU (-1: all on the CPU; needs the staging area)
+    int host_transfers = -1;            // --host-transfers: small per-layer transfers of decode-sized forwards by cudaMemcpyAsync
+                                        // (0, copy) or through mapped host memory (1, mapped); -1 = mapped on HIP, copy on CUDA
 };
 
 struct NcStats {
@@ -61,6 +76,7 @@ struct NcStats {
     uint64_t peer_expert_hits = 0;
     uint64_t cpu_expert_misses = 0;
     uint64_t lru_promotions = 0;
+    uint64_t promo_waits = 0;           // exclusive host experts: plans that waited for an evicted expert's copy back
     uint64_t mtp_drafted = 0;
     uint64_t mtp_accepted = 0;
     uint64_t mtp_steps = 0;
@@ -71,7 +87,7 @@ struct NcStats {
     uint64_t elastic_returns = 0;
 
     void reset() {
-        total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = 0;
+        total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = promo_waits = 0;
         mtp_drafted = mtp_accepted = mtp_steps = 0;
         lookup_drafted = lookup_accepted = lookup_steps = 0;
         elastic_borrows = elastic_returns = 0;
@@ -304,6 +320,9 @@ public:
     const NcPlacementSummary& placement() const { return placement_; }
     const NcStats& stats() const { return stats_; }
     void reset_stats() { stats_.reset(); }
+    void print_profile(std::FILE* f) const;   // the --profile report (nothing when the profiler is off)
+    // The final normed hidden state (dim floats) of row `row` of the last forward, for parity checks (--decode-taps).
+    bool read_final_hidden(int row, std::vector<float>& out, std::string& err);
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
 

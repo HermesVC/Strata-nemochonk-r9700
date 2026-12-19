@@ -1,7 +1,7 @@
 // engine/src/nemochonk/nc_elastic.hpp - Per-GPU CUDA Virtual Memory Management (VMM) for Elastic VRAM (--elastic).
 // Reserves fixed virtual address ranges for DSA KV caches and MoE expert pools on each GPU,
-// dynamically borrowing 2 MiB physical chunks from tail MoE expert slots as context grows
-// and returning them on reset_state().
+// dynamically borrowing physical chunks (nc_vmm_chunk_bytes) from the end of the expert range as context grows - the top
+// slots of every layer when the pool is interleaved - and returning them on reset_state().
 #pragma once
 
 #if !defined(STRATA_USE_HIP)
@@ -199,6 +199,20 @@ inline bool nc_vmm_set_access(int dev_id, uint64_t at, uint64_t bytes) {
 inline bool nc_vmm_api_ok() { return NcVmmApi::get().ok; }
 #endif  // STRATA_USE_HIP
 
+// The chunk an elastic range maps at a time: the driver's minimum granularity is 64 KiB-ish on Windows HIP, which made the
+// 19 GiB expert pool ~300K chunks - minutes of hipMemMap at load and hours of hipMemUnmap at unload (2026-12-19, R9700).
+// 2 MiB (rounded up to the granularity; NC_VMM_CHUNK_MB overrides) keeps the 27 KV ranges' first chunks small.
+inline uint64_t nc_vmm_chunk_bytes(int dev_id) {
+    const uint64_t g = nc_vmm_granularity(dev_id);
+    if (g == 0) return 0;
+    uint64_t want = 2ull << 20;
+    if (const char* e = std::getenv("NC_VMM_CHUNK_MB")) {
+        const long mb = std::strtol(e, nullptr, 10);
+        if (mb > 0) want = (uint64_t)mb << 20;
+    }
+    return ((want + g - 1) / g) * g;
+}
+
 class NcVmmRange {
 public:
     NcVmmRange() = default;
@@ -220,7 +234,7 @@ public:
 
     bool reserve(int dev_id, uint64_t bytes) {
         release();
-        const uint64_t g = nc_vmm_granularity(dev_id);
+        const uint64_t g = nc_vmm_chunk_bytes(dev_id);
         if (!nc_vmm_api_ok() || g == 0 || bytes == 0) return false;
         const uint64_t n = (bytes + g - 1) / g;
         uint64_t p = 0;
