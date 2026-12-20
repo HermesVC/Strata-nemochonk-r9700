@@ -1055,6 +1055,9 @@ __global__ void k_fp8_block32_gemv_m1(const __nv_bfloat16* __restrict__ A,
     }
 }
 
+// M = 2..6 rows (verify windows, drafts): per row exactly k_fp8_block32_gemv_m1's arithmetic (16 unscaled products in the
+// same fma nesting, then fma(sum, block scale, acc), the same lane split and reduction), so a token's dense output is the
+// same bits at M = 1 and in a window - as with the BF16 GEMVs (nc_unit_test: test_dense_mxfp8_exact, M=1 vs M=4).
 template <typename OutT>
 __global__ void k_fp8_block32_gemv_vec(const __nv_bfloat16* __restrict__ A,
                                        const uint8_t* __restrict__ W_fp8,
@@ -1073,31 +1076,40 @@ __global__ void k_fp8_block32_gemv_vec(const __nv_bfloat16* __restrict__ A,
     float acc[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int j = lane; j < K16; j += 32) {
         uint4 wv = __ldg(w_row + j);
-        float sc = d_e8m0_to_f32(__ldg(s_row + (j >> 1)));
+        const float sc = d_e8m0_to_f32(__ldg(s_row + (j >> 1)));
         const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
         float wf[16];
         #pragma unroll
-        for (int u = 0; u < 16; ++u) wf[u] = d_fp8_e4m3_to_f32(wb[u]) * sc;
+        for (int u = 0; u < 16; ++u) wf[u] = d_fp8_e4m3_to_f32(wb[u]);   // unscaled, as in the M = 1 kernel
 
-        const int kbase = j << 4;
         #pragma unroll
         for (int m = 0; m < 6; ++m) {
             if (m >= M) break;
-            const uint4* a_ptr = reinterpret_cast<const uint4*>(A + (int64_t)m * K + kbase);
-            uint4 av0 = __ldg(a_ptr + 0);
-            uint4 av1 = __ldg(a_ptr + 1);
-            const uint32_t* a0 = reinterpret_cast<const uint32_t*>(&av0);
-            const uint32_t* a1 = reinterpret_cast<const uint32_t*>(&av1);
+            const uint4* a_row = reinterpret_cast<const uint4*>(A + (int64_t)m * K);
+            uint4 av0 = __ldg(a_row + (j << 1) + 0);
+            uint4 av1 = __ldg(a_row + (j << 1) + 1);
+            const uint32_t* a32_0 = reinterpret_cast<const uint32_t*>(&av0);
+            const uint32_t* a32_1 = reinterpret_cast<const uint32_t*>(&av1);
+            float bacc = 0.0f;
             #pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                float2 af = nc_bf162_to_f32x2_dev(a0[u]);
-                acc[m] = fmaf(wf[2 * u], af.x, fmaf(wf[2 * u + 1], af.y, acc[m]));
+            for (int u = 0; u < 2; ++u) {
+                float2 a01 = nc_bf162_to_f32x2_dev(a32_0[2 * u + 0]);
+                float2 a23 = nc_bf162_to_f32x2_dev(a32_0[2 * u + 1]);
+                bacc = fmaf(wf[4 * u + 0], a01.x,
+                       fmaf(wf[4 * u + 1], a01.y,
+                       fmaf(wf[4 * u + 2], a23.x,
+                       fmaf(wf[4 * u + 3], a23.y, bacc))));
             }
             #pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                float2 af = nc_bf162_to_f32x2_dev(a1[u]);
-                acc[m] = fmaf(wf[8 + 2 * u], af.x, fmaf(wf[8 + 2 * u + 1], af.y, acc[m]));
+            for (int u = 0; u < 2; ++u) {
+                float2 a01 = nc_bf162_to_f32x2_dev(a32_1[2 * u + 0]);
+                float2 a23 = nc_bf162_to_f32x2_dev(a32_1[2 * u + 1]);
+                bacc = fmaf(wf[8 + 4 * u + 0], a01.x,
+                       fmaf(wf[8 + 4 * u + 1], a01.y,
+                       fmaf(wf[8 + 4 * u + 2], a23.x,
+                       fmaf(wf[8 + 4 * u + 3], a23.y, bacc))));
             }
+            acc[m] = fmaf(bacc, sc, acc[m]);
         }
     }
     #pragma unroll
@@ -1123,6 +1135,137 @@ __global__ void k_fp8_block32_dequant_bf16(const uint8_t* __restrict__ W_fp8,
     int64_t blk = idx >> 5;
     float v = d_fp8_e4m3_to_f32(W_fp8[idx]) * d_e8m0_to_f32(W_e8m0[blk]);
     W_bf16[idx] = nc_f32_to_bf16_dev(v);
+}
+
+// The same dequantization, 16 weights per thread (one 16-byte load of E4M3 bytes, two 16-byte stores of BF16): the
+// per-byte kernel above ran at a few GB/s and cost ~0.2 s per 4096-token prompt chunk with FP8 dense weights.  Same value
+// per weight (an E4M3 value times a power of two, exact in BF16).  Needs N * K to be a multiple of 16 (K % 32 == 0 here).
+__global__ void k_fp8_block32_dequant_bf16_x16(const uint4* __restrict__ W_fp8,
+                                               const uint8_t* __restrict__ W_e8m0,
+                                               uint4* __restrict__ W_bf16,
+                                               int64_t n16) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n16) return;
+    const uint4 q = __ldg(W_fp8 + i);
+    const float sc = d_e8m0_to_f32(__ldg(W_e8m0 + (i >> 1)));   // 16 weights = half a block of 32
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(&q);
+    uint32_t o[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t lo = __float_as_uint(d_fp8_e4m3_to_f32(b[2 * j]) * sc) >> 16;       // exact: no rounding needed
+        const uint32_t hi = __float_as_uint(d_fp8_e4m3_to_f32(b[2 * j + 1]) * sc) >> 16;
+        o[j] = lo | (hi << 16);
+    }
+    W_bf16[2 * i]     = make_uint4(o[0], o[1], o[2], o[3]);
+    W_bf16[2 * i + 1] = make_uint4(o[4], o[5], o[6], o[7]);
+}
+
+// The x16 kernel when K % 32 == 0 (always for block-32 FP8); the per-byte kernel otherwise.
+static void nc_fp8_block32_dequant_bf16(const uint8_t* fp8, const uint8_t* e8m0, __nv_bfloat16* dst, int N, int K,
+                                        cudaStream_t stream) {
+    const int64_t total = (int64_t)N * K;
+    if ((K & 31) == 0) {
+        const int64_t n16 = total >> 4;
+        k_fp8_block32_dequant_bf16_x16<<<(unsigned)((n16 + 255) / 256), 256, 0, stream>>>(
+            reinterpret_cast<const uint4*>(fp8), e8m0, reinterpret_cast<uint4*>(dst), n16);
+    } else {
+        k_fp8_block32_dequant_bf16<<<(int)((total + 255) / 256), 256, 0, stream>>>(fp8, e8m0, dst, N, K);
+    }
+}
+
+// Host: BF16 weights that are exactly e4m3 x s per block of 32 (the dense weights the safetensors loader builds from a
+// block-32 E4M3 qscale'd checkpoint, apply_qscale_if_present) as FP8_B32: E4M3FN bytes + UE8M0 exponents holding the same
+// values bit for bit (k_fp8_block32_dequant_bf16 gives back the input BF16).  A block with scale <= 0 is all zero (the
+// loader zeroes it) and gets exponent byte 0 (scale 0).  Returns false - and the caller keeps BF16 - when a scale is not
+// a normal power of two or a weight is not exactly an E4M3 value times it.
+static inline float host_fp8_e4m3_to_f32(uint8_t b) {
+    const uint32_t e = (b >> 3) & 0x0Fu, m = b & 0x07u;
+    float v;
+    if (e == 0u) {
+        v = (float)m * (1.0f / 512.0f);
+    } else {
+        const uint32_t bits = ((e + 120u) << 23) | (m << 20);
+        std::memcpy(&v, &bits, 4);
+    }
+    return (b & 0x80u) ? -v : v;
+}
+
+static bool nc_pack_fp8_b32_rows(const uint16_t* w_bf16, const float* scales, int r0, int r1, int K, uint8_t* fp8,
+                                  uint8_t* e8m0) {
+    const int bpr = K / 32;
+    for (int r = r0; r < r1; ++r) {
+        for (int blk = 0; blk < bpr; ++blk) {
+            const size_t bi = (size_t)r * bpr + blk;
+            const uint16_t* w = w_bf16 + (size_t)r * K + (size_t)blk * 32;
+            uint8_t* q = fp8 + (size_t)r * K + (size_t)blk * 32;
+            const float s = scales[bi];
+            if (!(s > 0.0f)) {
+                for (int j = 0; j < 32; ++j) {
+                    if ((w[j] & 0x7FFFu) != 0) return false;
+                    q[j] = (uint8_t)((w[j] >> 8) & 0x80u);   // +-0
+                }
+                e8m0[bi] = 0;
+                continue;
+            }
+            uint32_t sb;
+            std::memcpy(&sb, &s, 4);
+            const uint32_t ex = (sb >> 23) & 0xFFu;
+            if ((sb & 0x807FFFFFu) != 0 || ex == 0u || ex == 255u) return false;   // a positive normal power of two
+            e8m0[bi] = (uint8_t)ex;
+            for (int j = 0; j < 32; ++j) {
+                const uint32_t wb = (uint32_t)w[j] << 16;
+                float wf;
+                std::memcpy(&wf, &wb, 4);
+                const float v = wf / s;                       // exact: s is a power of two (checked below by the round trip)
+                if (!std::isfinite(v)) return false;
+                const float a = std::fabs(v);
+                uint8_t code = 0;
+                if (a != 0.0f) {
+                    int e2 = 0;
+                    const float f = std::frexp(a, &e2);       // a = f * 2^e2, f in [0.5, 1)
+                    const int ue = e2 - 1;                    // a = (2f) * 2^ue, 2f in [1, 2)
+                    if (ue >= -6) {
+                        if (ue > 8) return false;
+                        const float mf = (2.0f * f - 1.0f) * 8.0f;
+                        const int m = (int)mf;
+                        if ((float)m != mf) return false;
+                        if (ue == 8 && m == 7) return false;  // 0x7F / 0xFF are NaN in E4M3FN
+                        code = (uint8_t)(((ue + 7) << 3) | m);
+                    } else {
+                        const float mf = a * 512.0f;
+                        const int m = (int)mf;
+                        if ((float)m != mf || m < 1 || m > 7) return false;
+                        code = (uint8_t)m;
+                    }
+                }
+                if (std::signbit(v)) code |= 0x80u;
+                // the device dequant (fp8 * 2^(ex - 127), rounded to bf16) must give back exactly this weight
+                const float back = host_fp8_e4m3_to_f32(code) * s;
+                uint32_t bb;
+                std::memcpy(&bb, &back, 4);
+                if ((bb >> 16) != w[j] || (bb & 0xFFFFu) != 0) return false;
+                if ((bb & 0x7F800000u) == 0 && (bb & 0x007FFFFFu) != 0) return false;   // subnormal: the device flushes it
+                q[j] = code;
+            }
+        }
+    }
+    return true;
+}
+
+bool nc_pack_fp8_b32_exact(const uint16_t* w_bf16, const float* scales, int N, int K, uint8_t* fp8, uint8_t* e8m0) {
+    if (N <= 0 || K <= 0 || (K & 31) != 0) return false;
+    // rows in parallel (the dense weights are ~1.2 G values: single-threaded this added ~30 s to the load)
+    const int nt = std::max(1, std::min<int>((int)std::thread::hardware_concurrency(), (N + 255) / 256));
+    if (nt == 1) return nc_pack_fp8_b32_rows(w_bf16, scales, 0, N, K, fp8, e8m0);
+    std::vector<std::thread> th;
+    std::vector<char> ok((size_t)nt, 0);
+    for (int t = 0; t < nt; ++t) {
+        const int r0 = (int)((int64_t)N * t / nt), r1 = (int)((int64_t)N * (t + 1) / nt);
+        th.emplace_back([&, t, r0, r1]() { ok[(size_t)t] = nc_pack_fp8_b32_rows(w_bf16, scales, r0, r1, K, fp8, e8m0); });
+    }
+    for (auto& x : th) x.join();
+    for (char c : ok) if (!c) return false;
+    return true;
 }
 
 __global__ void k_fp8_block32_dequant_f16(const uint8_t* __restrict__ W_fp8,
@@ -1182,7 +1325,7 @@ void nc_linear(cublasHandle_t handle,
         return;
     }
     if (has_bf16_tc) {
-        k_fp8_block32_dequant_bf16<<<(int)((total + 255) / 256), 256, 0, stream>>>(W.fp8, W.e8m0, scratch, W.N, W.K);
+        nc_fp8_block32_dequant_bf16(W.fp8, W.e8m0, scratch, W.N, W.K, stream);
         nc_bf16_linear(handle, A, scratch, C, M, W.N, W.K, stream, nullptr);
     } else {
         __half* w_f16 = reinterpret_cast<__half*>(scratch);
@@ -1213,7 +1356,7 @@ void nc_cache_linear_bf16(const NcLinearWeight& W, __nv_bfloat16* dst_bf16, cuda
     if (!dst_bf16 || !nc_can_cache_linear_bf16(W)) return;
     const int64_t total = (int64_t)W.N * W.K;
     if (W.qtype == NcQuantType::FP8_B32 || W.is_fp8) {
-        k_fp8_block32_dequant_bf16<<<(int)((total + 255) / 256), 256, 0, stream>>>(W.fp8, W.e8m0, dst_bf16, W.N, W.K);
+        nc_fp8_block32_dequant_bf16(W.fp8, W.e8m0, dst_bf16, W.N, W.K, stream);
     } else {
         nc_dequant_to_bf16(W.qtype, W.raw, dst_bf16, total, stream);
     }
@@ -1264,7 +1407,7 @@ void nc_linear_f32(cublasHandle_t handle,
         return;
     }
     if (has_bf16_tc) {
-        k_fp8_block32_dequant_bf16<<<(int)((total + 255) / 256), 256, 0, stream>>>(W.fp8, W.e8m0, scratch, W.N, W.K);
+        nc_fp8_block32_dequant_bf16(W.fp8, W.e8m0, scratch, W.N, W.K, stream);
         nc_bf16_linear_f32(handle, A, scratch, C, M, W.N, W.K, stream, nullptr);
     } else {
         __half* w_f16 = reinterpret_cast<__half*>(scratch);
@@ -1910,7 +2053,9 @@ k_dsa_indexer_scores_vec(const __nv_bfloat16* __restrict__ q_idx,
 }
 
 #if defined(STRATA_USE_HIP)
-// Tiled prompt scorer for HIP, where the tensor-core scorer below does not exist.  k_dsa_indexer_scores_vec reads every key
+// Tiled scalar scorer for HIP: decode windows of 2..15 queries, and prompt chunks with NC_IDX_KERNEL=scalar or on AMD
+// targets without the WMMA scorer below.
+// k_dsa_indexer_scores_vec reads every key
 // once per query: a chunk of T queries over a long context reads the key cache T times (at 500K that is ~128 MB per query
 // and per indexed layer).  Here a block keeps kIdxTileQ queries in LDS and walks kIdxTileKeyGroups groups of 8 keys, so each
 // key is read once per kIdxTileQ queries.  The value of every (query, key) is computed with the same per-lane expression,
@@ -1987,6 +2132,121 @@ k_dsa_indexer_scores_tiled(const __nv_bfloat16* __restrict__ q_idx,
             }
         }
     }
+}
+
+// RDNA4 (gfx12) BF16 WMMA prompt scorer, for exactly 4 indexer heads of 128 dims.  A block owns kIdxWmmaQ = 32 queries and
+// walks `nsub` sub-blocks of 64 keys (each staged in LDS once and shared by the 4 waves).  Wave w owns queries 8w .. 8w + 7
+// as two row tiles of 16 rows = 4 queries x 4 heads (row r: query r / 4, head r % 4); a 16 x 16 x 16 WMMA multiplies them
+// by 16 keys, 8 steps over the 128 dims.  The products of bf16 q and k are exact in fp32; only the order of the fp32
+// summation of each dot differs from k_dsa_indexer_scores_vec (same size of error vs FP64).  The accumulator puts the 4 heads of a query in one lane, so
+// ReLU, the head weight (bf16 -> fp32 times w_scale, the same expression) and the head sum run as in the scalar scorer:
+// total = fma(w[h], max(0, dot[h]), total) for h = 0, 1, 2, 3 from 0.  Same score layout, same causal stores.
+// (nc_unit_test: test_dsa_indexer_wmma_vs_fp64.)
+constexpr int kIdxWmmaQ = 32;
+constexpr int kIdxWmmaKeys = 64;
+constexpr int kIdxWmmaRow = 136;   // bf16 per staged key row: 128 + 8, so the 16 rows a fragment load reads spread over the banks
+
+__global__ void __launch_bounds__(128)
+k_dsa_indexer_scores_wmma(const __nv_bfloat16* __restrict__ q_idx,
+                          const __nv_bfloat16* __restrict__ w_idx,
+                          const __nv_bfloat16* __restrict__ idx_k_cache,
+                          float* __restrict__ scores,
+                          int pos_start, int T, int score_stride, int nsub, float w_scale) {
+#if defined(__GFX12__)
+    using b8_t = short __attribute__((ext_vector_type(8)));
+    using f8_t = float __attribute__((ext_vector_type(8)));
+    const int t0 = blockIdx.y * kIdxWmmaQ;
+    const int jb = blockIdx.x * kIdxWmmaKeys * nsub;
+    const int t_last = min(T, t0 + kIdxWmmaQ) - 1;
+    if (jb > pos_start + t_last) return;              // every key of the block is past every query of the block (uniform)
+    const int tid   = threadIdx.x;
+    const int wid   = tid >> 5;
+    const int lane  = tid & 31;
+    const int l16   = lane & 15;
+    const int khalf = lane >> 4;
+
+    __shared__ __align__(16) short s_k[kIdxWmmaKeys * kIdxWmmaRow];
+
+    // A fragments: row tile rt, row l16 = query 8 wid + 4 rt + l16 / 4, head l16 % 4; dims 16 ks + 8 khalf .. + 7
+    b8_t qa[2][8];
+    // head weights of the accumulator rows this lane holds: rows 8 khalf + i = query 2 khalf + i / 4, head i % 4
+    float wv[2][8];
+    #pragma unroll
+    for (int rt = 0; rt < 2; ++rt) {
+        const int t = t0 + 8 * wid + 4 * rt + (l16 >> 2);
+        const short* qrow = reinterpret_cast<const short*>(q_idx) + ((int64_t)t * 4 + (l16 & 3)) * 128 + khalf * 8;
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks)
+            qa[rt][ks] = (t < T) ? *reinterpret_cast<const b8_t*>(qrow + ks * 16) : b8_t{0, 0, 0, 0, 0, 0, 0, 0};
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int tw = t0 + 8 * wid + 4 * rt + 2 * khalf + (i >> 2);
+            wv[rt][i] = (tw < T) ? nc_bf16_to_f32_dev(w_idx[(int64_t)tw * 4 + (i & 3)]) * w_scale : 0.0f;
+        }
+    }
+
+    for (int sb = 0; sb < nsub; ++sb) {
+        const int j0 = jb + sb * kIdxWmmaKeys;
+        if (j0 > pos_start + t_last) break;            // uniform: the rest of the block's keys are masked for all its queries
+        __syncthreads();                               // the previous sub-block's fragment reads are done
+        for (int idx = tid; idx < kIdxWmmaKeys * 16; idx += 128) {
+            const int key = idx >> 4, c = idx & 15;
+            const int j = j0 + key;
+            *reinterpret_cast<uint4*>(s_k + key * kIdxWmmaRow + c * 8) = (j < score_stride)
+                ? __ldg(reinterpret_cast<const uint4*>(idx_k_cache + (int64_t)j * 128) + c)
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int ct = 0; ct < kIdxWmmaKeys / 16; ++ct) {
+            const int key = ct * 16 + l16;
+            const int j = j0 + key;
+            b8_t kb[8];
+            #pragma unroll
+            for (int ks = 0; ks < 8; ++ks) kb[ks] = *reinterpret_cast<const b8_t*>(s_k + key * kIdxWmmaRow + ks * 16 + khalf * 8);
+            #pragma unroll
+            for (int rt = 0; rt < 2; ++rt) {
+                // every 16-dim step from a zero accumulator, the partial dots summed in fp32 adds: chaining the accumulator
+                // through the 8 steps measured 1.15-1.4x the scalar scorer's error vs FP64 (mean), this 0.95-1.1x
+                const f8_t zero = f8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                f8_t acc = zero;
+                #pragma unroll
+                for (int ks = 0; ks < 8; ++ks) acc += __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(qa[rt][ks], kb[ks], zero);
+                float tot0 = 0.0f, tot1 = 0.0f;
+                #pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    tot0 = fmaf(wv[rt][h], fmaxf(0.0f, acc[h]), tot0);
+                    tot1 = fmaf(wv[rt][4 + h], fmaxf(0.0f, acc[4 + h]), tot1);
+                }
+                const int ta = t0 + 8 * wid + 4 * rt + 2 * khalf;
+                if (ta < T && j <= pos_start + ta) scores[(int64_t)ta * score_stride + j] = tot0;
+                if (ta + 1 < T && j <= pos_start + ta + 1) scores[(int64_t)(ta + 1) * score_stride + j] = tot1;
+            }
+        }
+    }
+#else
+    // only gfx12 has this body; nc_idx_wmma_choice never picks it elsewhere - fail loudly rather than leave scores unwritten
+    (void)q_idx; (void)w_idx; (void)idx_k_cache; (void)scores; (void)pos_start; (void)T; (void)score_stride; (void)nsub;
+    (void)w_scale;
+    __builtin_trap();
+#endif
+}
+#endif
+
+#if defined(STRATA_USE_HIP)
+// NC_IDX_KERNEL=scalar keeps prompt chunks on the scalar scorers (tiled on HIP); impl >= 0 overrides it (unit tests: 0 scalar,
+// 1 WMMA).  The WMMA scorer exists for RDNA4 (gfx12) only.
+static bool nc_idx_wmma_choice(int impl) {
+    if (!nc_grouped_mxfp4_tc_supported(0)) return false;
+    if (impl >= 0) return impl == 1;
+    static int choice = -1;
+    if (choice < 0) {
+        const char* e = std::getenv("NC_IDX_KERNEL");
+        if (e && std::strcmp(e, "scalar") != 0 && std::strcmp(e, "wmma") != 0)
+            std::fprintf(stderr, "[nc] NC_IDX_KERNEL=%s: expected scalar or wmma; using wmma\n", e);
+        choice = (e && std::strcmp(e, "scalar") == 0) ? 0 : 1;
+    }
+    return choice == 1;
 }
 #endif
 
@@ -2111,7 +2371,7 @@ __global__ void k_dsa_radix_topk(const float* __restrict__ scores, int score_str
     __syncthreads();
 
     for (int shift = 24; shift >= 0; shift -= 8) {
-        hist[tid] = 0;
+        for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
         __syncthreads();
         uint32_t pref = s_prefix;
         uint32_t mask = (shift == 24) ? 0u : (~0u << (shift + 8));
@@ -2303,13 +2563,22 @@ __global__ void k_dsa_finish11(const float* __restrict__ scores, int topk,
     }
 }
 
-void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
-                         const __nv_bfloat16* idx_k_cache,
-                         float* score_scratch, int32_t* topk_out,
-                         int pos_start, int T, int idx_heads, int idx_dim, int topk,
-                         cudaStream_t stream, uint32_t* topk_scratch, bool use_tc) {
+// Indexer scores of T queries (rows of score_scratch, stride pos_start + T; row t written for keys 0 .. pos_start + t).
+void nc_dsa_indexer_scores(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                           const __nv_bfloat16* idx_k_cache, float* score_scratch,
+                           int pos_start, int T, int idx_heads, int idx_dim,
+                           cudaStream_t stream, bool use_tc, int impl) {
     int max_kv = pos_start + T;
     float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
+#if defined(STRATA_USE_HIP)
+    if (use_tc && T >= 16 && idx_dim == 128 && idx_heads == 4 && nc_idx_wmma_choice(impl)) {
+        // keys per block: enough sub-blocks to reuse the block's queries, few enough to keep >= ~4 blocks per CU busy
+        const int nsub = std::max(1, std::min(8, max_kv / (kIdxWmmaKeys * 256)));
+        dim3 grid((max_kv + kIdxWmmaKeys * nsub - 1) / (kIdxWmmaKeys * nsub), (T + kIdxWmmaQ - 1) / kIdxWmmaQ);
+        k_dsa_indexer_scores_wmma<<<grid, 128, 0, stream>>>(
+            q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, nsub, w_scale);
+    } else
+#endif
 #if !defined(STRATA_USE_HIP)
     if (use_tc && T >= 16 && idx_dim == 128 && idx_heads <= 8) {
         dim3 grid_tc((max_kv + 31) / 32, (T + 31) / 32);
@@ -2317,8 +2586,10 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
             q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
     } else
 #else
-    // HIP has no tensor-core scorer; use_tc selects the tiled scalar scorer, bit-identical to k_dsa_indexer_scores_vec.
-    if (use_tc && T >= 16 && idx_dim == 128 && idx_heads <= kIdxTileHeads) {
+    // The tiled scalar scorer, bit-identical to k_dsa_indexer_scores_vec: prompt chunks without the WMMA scorer
+    // (NC_IDX_KERNEL=scalar or not gfx12), and decode windows of 2..15 queries, which then read each key once per window
+    // instead of once per query.  T == 1 keeps the per-query kernel.
+    if (use_tc && T >= 2 && idx_dim == 128 && idx_heads <= kIdxTileHeads) {
         dim3 grid_tiled((max_kv + kIdxTileKeys - 1) / kIdxTileKeys, (T + kIdxTileQ - 1) / kIdxTileQ);
         k_dsa_indexer_scores_tiled<<<grid_tiled, 128, 0, stream>>>(
             q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, idx_heads, w_scale);
@@ -2330,6 +2601,15 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
             q_idx, w_idx, idx_k_cache, score_scratch, pos_start, max_kv, idx_heads, w_scale);
     }
 
+}
+
+void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                         const __nv_bfloat16* idx_k_cache,
+                         float* score_scratch, int32_t* topk_out,
+                         int pos_start, int T, int idx_heads, int idx_dim, int topk,
+                         cudaStream_t stream, uint32_t* topk_scratch, bool use_tc, int impl) {
+    const int max_kv = pos_start + T;
+    nc_dsa_indexer_scores(q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, idx_heads, idx_dim, stream, use_tc, impl);
     if (T == 1 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr) {
         uint32_t* g_hist = topk_scratch;
         uint32_t* g_meta = topk_scratch + 2048;
@@ -2342,9 +2622,18 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
         k_dsa_emit11<<<nb, 256, 0, stream>>>(score_scratch, max_kv, topk, g_meta, topk_out, g_cand);
         k_dsa_finish11<<<1, 256, 0, stream>>>(score_scratch, topk, g_meta, topk_out, g_cand);
     } else {
-        k_dsa_radix_topk<<<T, 256, 0, stream>>>(
-            score_scratch, max_kv, topk_out, pos_start, topk);
+        nc_dsa_radix_topk_rows(score_scratch, max_kv, topk_out, pos_start, T, topk, 0, stream);
     }
+}
+
+// One block per query row.  A call has few rows (a prompt sub-tile of GpuCtx::IDX_TILE, or a decode window of 2..15), so
+// rows over a context of more than 16K keys (score_stride) get 1024 threads: four times the loads in flight per block for
+// the same passes.  The kept set does not depend on the block size (every key above the threshold, then threshold ties up
+// to topk, in the order the atomics give - as with 256).  threads 0: choose by score_stride.
+void nc_dsa_radix_topk_rows(const float* scores, int score_stride, int32_t* topk_out, int pos_start, int T, int topk,
+                            int threads, cudaStream_t stream) {
+    if (threads <= 0) threads = (score_stride > 16384) ? 1024 : 256;
+    k_dsa_radix_topk<<<T, threads, 0, stream>>>(scores, score_stride, topk_out, pos_start, topk);
 }
 
 template <NcKvType KV>

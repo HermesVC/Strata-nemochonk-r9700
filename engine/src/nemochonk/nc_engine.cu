@@ -1219,7 +1219,9 @@ struct NcEngine::Impl {
         return st.find(base + ".qscale_weight");
     }
 
-    bool apply_qscale_if_present(const std::string& weight_name, int N, int K, uint16_t* w_bf16, std::string& err) {
+    // scales_out (optional): the tensor's block scales are appended (N x K/32 floats) when it has a qscale
+    bool apply_qscale_if_present(const std::string& weight_name, int N, int K, uint16_t* w_bf16, std::string& err,
+                                 std::vector<float>* scales_out = nullptr) {
         if ((K & 31) != 0) return true;
         const TensorLoc* sloc = find_qscale_tensor(weight_name);
         if (!sloc) return true;
@@ -1248,7 +1250,42 @@ struct NcEngine::Impl {
                 }
             }
         }
+        if (scales_out) scales_out->insert(scales_out->end(), scales.begin(), scales.end());
         return true;
+    }
+
+    // --dense-fp8 (default on): a dense matrix whose qscale'd BF16 values are exactly e4m3 x 2^k per block of 32 (true for
+    // every qscale of the NemoChonk checkpoints: power-of-two scales) is stored as FP8_B32 - the same values in ~1.03 bytes
+    // per weight instead of 2.  Prefill dequantizes it back to the identical BF16 for the same GEMM; decode reads the bytes
+    // directly (k_fp8_block32_gemv_*: same weights, another fp32 summation order).
+    // Returns 1 stored as FP8_B32, 0 not packable (keep BF16), -1 error (err set).
+    bool pack_dense_fp8 = true;
+    int dense_fp8_packed = 0, dense_fp8_kept = 0;
+    size_t dense_fp8_saved_b = 0;
+    int try_store_fp8_b32(GpuCtx& g, const uint16_t* w_bf16, const std::vector<float>& scales, int N, int K,
+                          NcLinearWeight& out, bool track_prefill_deq, std::string& err) {
+        const size_t wbytes = (size_t)N * (size_t)K;
+        const size_t sbytes = (size_t)N * (size_t)(K / 32);
+        if (!pack_dense_fp8 || (K & 31) != 0 || scales.size() != sbytes) return 0;
+        std::vector<uint8_t> wq(wbytes), e8(sbytes);
+        if (!nc_pack_fp8_b32_exact(w_bf16, scales.data(), N, K, wq.data(), e8.data())) {
+            ++dense_fp8_kept;
+            return 0;
+        }
+        out.qtype = NcQuantType::FP8_B32;
+        out.is_fp8 = true;
+        out.bf16 = nullptr;
+        out.fp8 = g.dev_alloc<uint8_t>(wbytes, err);
+        if (!out.fp8) return -1;
+        out.e8m0 = g.dev_alloc<uint8_t>(sbytes, err);
+        if (!out.e8m0) return -1;
+        NC_CUDA_CHECK(cudaMemcpy(out.fp8, wq.data(), wbytes, cudaMemcpyHostToDevice));
+        NC_CUDA_CHECK(cudaMemcpy(out.e8m0, e8.data(), sbytes, cudaMemcpyHostToDevice));
+        fp8_linear_count++;
+        if (track_prefill_deq) g.max_fp8_elems = std::max(g.max_fp8_elems, wbytes);
+        ++dense_fp8_packed;
+        dense_fp8_saved_b += 2 * wbytes - wbytes - sbytes;
+        return 1;
     }
 
     bool upload_linear(GpuCtx& g, const std::string& weight_name, int N, int K, NcLinearWeight& out, std::string& err,
@@ -1269,8 +1306,11 @@ struct NcEngine::Impl {
             if (find_qscale_tensor(weight_name)) {
                 const size_t elems = (size_t)N * (size_t)K;
                 std::vector<uint16_t> buf(elems);
+                std::vector<float> scales;
                 if (!st.read_bf16(weight_name, buf.data(), elems, err)) return false;
-                if (!apply_qscale_if_present(weight_name, N, K, buf.data(), err)) return false;
+                if (!apply_qscale_if_present(weight_name, N, K, buf.data(), err, &scales)) return false;
+                const int fp8 = try_store_fp8_b32(g, buf.data(), scales, N, K, out, track_prefill_deq, err);
+                if (fp8 != 0) return fp8 > 0;
                 out.bf16 = g.dev_alloc<__nv_bfloat16>(elems, err);
                 if (!out.bf16) return false;
                 NC_CUDA_CHECK(cudaMemcpy(out.bf16, buf.data(), elems * sizeof(uint16_t), cudaMemcpyHostToDevice));
@@ -1354,13 +1394,24 @@ struct NcEngine::Impl {
 
         if (is_bf16) {
             std::vector<uint16_t> buf((size_t)total_N * (size_t)K);
+            std::vector<float> scales;
+            bool all_scaled = (K & 31) == 0;
             size_t row_off = 0;
             for (const auto& it : items) {
                 size_t elems = (size_t)it.second * (size_t)K;
                 uint16_t* dst = buf.data() + row_off * (size_t)K;
                 if (!st.read_bf16(it.first, dst, elems, err)) return false;
-                if (!apply_qscale_if_present(it.first, it.second, K, dst, err)) return false;
+                const size_t had = scales.size();
+                if (!apply_qscale_if_present(it.first, it.second, K, dst, err, &scales)) return false;
+                all_scaled = all_scaled && scales.size() == had + (size_t)it.second * (size_t)(K / 32);
                 row_off += (size_t)it.second;
+            }
+            const int fp8 = all_scaled ? try_store_fp8_b32(g, buf.data(), scales, total_N, K, out, true, err) : 0;
+            if (fp8 < 0) return false;
+            if (!all_scaled && pack_dense_fp8 && !scales.empty()) ++dense_fp8_kept;   // some parts unscaled: whole stack BF16
+            if (fp8 > 0) {
+                stacked = true;
+                return true;
             }
             out.bf16 = g.dev_alloc<__nv_bfloat16>((size_t)total_N * (size_t)K, err);
             if (!out.bf16) return false;
@@ -3706,6 +3757,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     }
     impl_->taps_dumped = false;
     impl_->fp8_linear_count = 0;
+    impl_->pack_dense_fp8 = opts.dense_fp8;
+    impl_->dense_fp8_packed = impl_->dense_fp8_kept = 0;
+    impl_->dense_fp8_saved_b = 0;
     impl_->kquant_linear_count = 0;
     impl_->kquant_expert_count = 0;
     impl_->sk_expert_count = 0;
@@ -4203,7 +4257,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!g.has_bf16_tc) {
             need = std::max(std::max(g.max_linear_elems, max_q) + (size_t)Tmax * g.max_linear_io, f32_io_need);
         } else if (max_q > 0) {
-            need = std::max(max_q, f32_io_need);
+            // FP8 / K-quant dequant of the largest matrix; the f32 IO part only serves the K-quant f32 paths (GGUF)
+            need = (g.max_deq_elems > 0) ? std::max(max_q, f32_io_need) : max_q;
         }
         if (need > 0) {
             if (!(g.d_fp8_deq = g.dev_alloc<__nv_bfloat16>(need, err))) return false;
@@ -4349,28 +4404,65 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             const size_t gran = (size_t)nc_vmm_chunk_bytes(g.dev_id);   // the pool's last chunk may be partly used
             avail_b = (avail_b > gran) ? (avail_b - gran) : 0;
         }
-        // --prefill-experts gpu: the staging area comes out of the expert cache's share (one MXFP4 expert per slot).
+        size_t sum_eb = 0;
+        for (auto& pr : gpu_moes) sum_eb += pr.first->eb.total();
+        const size_t unit = gpu_moes.empty() ? 0 : gpu_moes.front().first->eb.total();
+        bool same_size = true;
+        for (auto& pr : gpu_moes) same_size = same_size && (pr.first->eb.total() == unit);
+        // --elastic: what the KV still maps when it grows to --ctx, taken back from the expert pool then
+        uint64_t kv_more = 0;
+        if (opts.elastic) {
+            for (DsaCache* dc : g.elastic_dsas) {
+                const uint64_t gr = dc->k_vmm.granularity();
+                const size_t kv_row_b = nc_kv_row_bytes(cfg_.head_dim, dc->kv_type);
+                const size_t idx_row_b = (size_t)cfg_.dsa_head_dim * sizeof(__nv_bfloat16);
+                const int64_t need = 2 * Impl::kv_chunks_for_bytes(opts.max_ctx, kv_row_b, gr) +
+                                     Impl::kv_chunks_for_bytes(opts.max_ctx, idx_row_b, gr);
+                const int64_t have = dc->k_vmm.mapped_prefix() + dc->v_vmm.mapped_prefix() + dc->idx_vmm.mapped_prefix();
+                if (need > have) kv_more += (uint64_t)(need - have) * gr;
+            }
+        }
+        // expert slots per layer when `stage_b` bytes go to the staging area, and the fewest a layer keeps: the elastic
+        // floor (the slots left when the KV is mapped up to --ctx, minus a margin for chunk rounding) or all of them
+        auto slots_for = [&](size_t stage_b) -> int {
+            if (sum_eb == 0 || avail_b <= stage_b) return 0;
+            return (int)std::min<size_t>((avail_b - stage_b) / sum_eb, (size_t)cfg_.num_experts);
+        };
+        auto fewest_slots = [&](int slots) -> int {
+            if (!opts.elastic) return slots;
+            const uint64_t total_exp_bytes = (uint64_t)slots * sum_eb;
+            const uint64_t per_slot_all = (uint64_t)gpu_moes.size() * unit;
+            const int64_t fl = same_size && per_slot_all > 0 && total_exp_bytes > kv_more
+                ? (int64_t)((total_exp_bytes - kv_more) / per_slot_all) - 2 : 0;
+            return (fl <= 0) ? 0 : (fl >= slots ? slots : (int)fl);
+        };
+        // --prefill-experts gpu: the staging area comes out of the expert cache's share (one MXFP4 expert per slot).  By
+        // default (--prefill-stage-slots auto) it holds every expert a layer can miss - all but the fewest it keeps cached -
+        // so a prompt chunk sends no expert to the CPU.  Each staging slot costs every cached layer 1/L of a slot, so the size
+        // settles in a few rounds.
         size_t stage_slot_b = 0;
         int stage_slots = 0;
         if (opts.prefill_experts_gpu && !gpu_moes.empty()) {
             for (auto& pr : gpu_moes) if (!pr.first->is_kquant) stage_slot_b = std::max(stage_slot_b, pr.first->eb.total());
-            stage_slots = (stage_slot_b > 0) ? std::max(0, std::min(opts.prefill_stage_slots, cfg_.num_experts)) : 0;
+            if (stage_slot_b > 0 && opts.prefill_stage_slots >= 0) {
+                stage_slots = std::min(opts.prefill_stage_slots, cfg_.num_experts);
+            } else if (stage_slot_b > 0) {
+                for (int it = 0; it < 8; ++it) {
+                    const int want = cfg_.num_experts - fewest_slots(slots_for((size_t)stage_slots * stage_slot_b));
+                    if (want <= stage_slots) break;
+                    stage_slots = want;
+                }
+                // at most what the guard below lets through (under half of the expert share), so a tight card gets a
+                // smaller staging area instead of none
+                stage_slots = std::min(stage_slots, (int)((avail_b / 2 > 0 ? avail_b / 2 - 1 : 0) / stage_slot_b));
+            }
             const size_t stage_b = (size_t)stage_slots * stage_slot_b;
             if (stage_slots > 0 && avail_b > 2 * stage_b) avail_b -= stage_b;
             else stage_slots = 0;
         }
-        int slots_per_layer = 0;
-        if (!gpu_moes.empty()) {
-            size_t sum_eb = 0;
-            for (auto& pr : gpu_moes) sum_eb += pr.first->eb.total();
-            if (sum_eb > 0) slots_per_layer = (int)(avail_b / sum_eb);
-            slots_per_layer = std::min(slots_per_layer, cfg_.num_experts);
-        }
+        const int slots_per_layer = slots_for(0);
         if (opts.elastic && !gpu_moes.empty() && slots_per_layer > 0) {
             size_t total_exp_bytes = 0;
-            const size_t unit = gpu_moes.front().first->eb.total();
-            bool same_size = true;
-            for (auto& pr : gpu_moes) same_size = same_size && (pr.first->eb.total() == unit);
             g.elastic_interleaved = same_size;
             g.elastic_unit = unit;
             for (size_t i = 0; i < gpu_moes.size(); ++i) {
@@ -4385,22 +4477,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 }
                 total_exp_bytes += (size_t)slots_per_layer * mp->eb.total();
             }
-            // what the KV still maps when it grows to --ctx: the slots per layer left then (minus a margin for chunk
-            // rounding) size the exclusive host arenas
-            uint64_t kv_more = 0;
-            for (DsaCache* dc : g.elastic_dsas) {
-                const uint64_t gr = dc->k_vmm.granularity();
-                const size_t kv_row_b = nc_kv_row_bytes(cfg_.head_dim, dc->kv_type);
-                const size_t idx_row_b = (size_t)cfg_.dsa_head_dim * sizeof(__nv_bfloat16);
-                const int64_t need = 2 * Impl::kv_chunks_for_bytes(opts.max_ctx, kv_row_b, gr) +
-                                     Impl::kv_chunks_for_bytes(opts.max_ctx, idx_row_b, gr);
-                const int64_t have = dc->k_vmm.mapped_prefix() + dc->v_vmm.mapped_prefix() + dc->idx_vmm.mapped_prefix();
-                if (need > have) kv_more += (uint64_t)(need - have) * gr;
-            }
-            const uint64_t per_slot_all = (uint64_t)gpu_moes.size() * unit;
-            const int64_t floor_sl = same_size && total_exp_bytes > kv_more
-                ? (int64_t)((total_exp_bytes - kv_more) / per_slot_all) - 2 : 0;
-            g.elastic_floor_slots = (floor_sl <= 0) ? 0 : (floor_sl >= slots_per_layer ? slots_per_layer : (int)floor_sl);
+            // the slots per layer left when the KV is mapped up to --ctx size the exclusive host arenas
+            g.elastic_floor_slots = fewest_slots(slots_per_layer);
             if (!g.elastic_exp_vmm.reserve(g.dev_id, total_exp_bytes) ||
                 !g.elastic_exp_vmm.map_range(0, g.elastic_exp_vmm.chunks(), [&]() {
                     return nc_vmm_chunk_new(g.dev_id, g.elastic_exp_vmm.granularity());
@@ -4418,8 +4496,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             }
         }
         if (stage_slots > 0) {
-            // no layer misses more experts than the cache does not hold
-            stage_slots = std::min(stage_slots, cfg_.num_experts - std::min(slots_per_layer, cfg_.num_experts));
+            // no layer misses more experts than the cache does not hold (at its fewest: the elastic floor)
+            stage_slots = std::min(stage_slots, cfg_.num_experts - fewest_slots(slots_per_layer));
             if (stage_slots > 0) {
                 g.d_stage_pool = g.dev_alloc<uint8_t>((size_t)stage_slots * stage_slot_b, err);
                 if (!g.d_stage_pool) return false;
@@ -4575,6 +4653,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                      impl_->fp8_linear_count, impl_->kquant_linear_count, impl_->kquant_expert_count, impl_->sk_expert_count,
                      (int)impl_->p2p_ok, (int)opts.shortcut_overlap, opts.promote_thresh, (int)impl_->mtp.loaded,
                      (int)placement_.eprof_loaded, nc_kv_type_name(opts.kv_type), opts_.max_chunk);
+        if (impl_->dense_fp8_packed > 0 || impl_->dense_fp8_kept > 0) {
+            std::fprintf(stderr, "[nc] Dense weights as exact FP8_B32 (--dense-fp8): %d matrices, %.2f GiB saved; %d kept BF16 "
+                         "(not exactly e4m3 x 2^k, or stacked with unscaled parts)\n", impl_->dense_fp8_packed,
+                         (double)impl_->dense_fp8_saved_b / (1024.0 * 1024.0 * 1024.0), impl_->dense_fp8_kept);
+        }
         for (int gi = 0; gi < n_gpus; ++gi) {
             const auto& g = impl_->gpus[(size_t)gi];
             std::fprintf(stderr, "[nc]   GPU %d (%s, sm_%d %s, blocks %d..%d): dense=%.2f GiB, kv+scratch=%.2f GiB, experts=%.2f GiB (%d/%d slots/MoE = %.1f%%)\n",

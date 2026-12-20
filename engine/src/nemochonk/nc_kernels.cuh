@@ -166,6 +166,9 @@ void nc_linear_f32(cublasHandle_t handle,
                    size_t scratch_elems = 0);
 
 bool nc_can_cache_linear_bf16(const NcLinearWeight& W);
+// Host: pack BF16 weights that are exactly e4m3 x scale per block of 32 (power-of-two scales) as FP8_B32 bytes + UE8M0
+// exponents with the same values; false when any block is not exactly representable (keep BF16 then).
+bool nc_pack_fp8_b32_exact(const uint16_t* w_bf16, const float* scales, int N, int K, uint8_t* fp8, uint8_t* e8m0);
 void nc_cache_linear_bf16(const NcLinearWeight& W, __nv_bfloat16* dst_bf16, cudaStream_t stream);
 
 // ---- K-Quant DP4A / Prefill Dequant / MoE K-Quant CUDA API (nc_kquant_kernels.cu) ----
@@ -248,12 +251,24 @@ void nc_kv_cache_append(const __nv_bfloat16* k, const __nv_bfloat16* v,
 void nc_idx_k_cache_append(const __nv_bfloat16* k_idx, __nv_bfloat16* idx_k_cache,
                            int pos_start, int T, int idx_dim, cudaStream_t stream);
 
+// The scorer of nc_dsa_indexer_topk alone (unit tests time and check it).
+void nc_dsa_indexer_scores(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
+                           const __nv_bfloat16* idx_k_cache, float* score_scratch,
+                           int pos_start, int T, int idx_heads, int idx_dim,
+                           cudaStream_t stream, bool use_tc, int impl);
+
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const __nv_bfloat16* idx_k_cache,
                          float* score_scratch, int32_t* topk_out,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
-                         bool use_tc = false);
+                         bool use_tc = false,
+                         int impl = -1);   // -1: NC_IDX_KERNEL (prompt chunks on RDNA4 WMMA unless "scalar"), 0 scalar, 1 WMMA
+
+// Per-row radix top-k (row t keeps the topk best of its first pos_start + t + 1 scores); threads 0 = by score_stride
+// (1024 threads above 16K keys, else 256).
+void nc_dsa_radix_topk_rows(const float* scores, int score_stride, int32_t* topk_out, int pos_start, int T, int topk,
+                            int threads, cudaStream_t stream);
 
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,

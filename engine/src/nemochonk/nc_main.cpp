@@ -122,7 +122,10 @@ void print_usage() {
         "                         with the first run (exit 3 when a run differs beyond rounding)\n"
         "  --prefill-experts gpu|cpu  Prompt chunks: copy the experts the VRAM cache lacks and run them on the GPU (gpu,\n"
         "                         default on HIP) or run them on the CPU (cpu, default on CUDA)\n"
-        "  --prefill-stage-slots N    VRAM staging slots for those experts, one MoE layer at a time (default 320)\n"
+        "  --dense-fp8 0|1        Dense weights that are exactly E4M3 x 2^k per block of 32 (the checkpoint's qscale'd\n"
+        "                         weights) kept as FP8 bytes + exponents: same values, ~half the VRAM and reads (default 1)\n"
+        "  --prefill-stage-slots N|auto  VRAM staging slots for those experts, one MoE layer at a time (default auto: every\n"
+        "                         expert a layer can miss, at most half the expert VRAM, so MXFP4 prompt experts stay off the CPU)\n"
         "  --window-stage N       Decode windows: a layer keeps N missing experts on the CPU and copies the rest over PCIe\n"
         "                         to the GPU (default 2; -1 = all on the CPU; needs --prefill-experts gpu)\n"
         "  --host-transfers copy|mapped  Small per-layer transfers of decode, verify windows and drafts by cudaMemcpyAsync\n"
@@ -618,6 +621,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     }
 
     if (stdin_thread.joinable()) stdin_thread.join();
+    eng.print_profile(stderr);   // --profile: the summary and the raw trace (--profile-out) of the whole session
     return 0;
 }
 
@@ -715,7 +719,11 @@ int main(int argc, char** argv) {
             else if (v == "cpu") opts.prefill_experts_gpu = false;
             else { std::fprintf(stderr, "Unknown --prefill-experts '%s' (expected gpu or cpu)\n", v.c_str()); return 2; }
         }
-        else if (a == "--prefill-stage-slots") opts.prefill_stage_slots = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--dense-fp8") opts.dense_fp8 = (std::atoi(nx().c_str()) != 0);
+        else if (a == "--prefill-stage-slots") {
+            const std::string v = nx();
+            opts.prefill_stage_slots = (v == "auto") ? -1 : std::max(0, std::atoi(v.c_str()));
+        }
         else if (a == "--window-stage") {
             const std::string v = nx();
             char* end = nullptr;

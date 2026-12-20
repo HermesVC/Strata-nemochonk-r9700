@@ -43,7 +43,10 @@ struct NcEngineOpts {
 #else                                   //   staging area and run them on the GPU, instead of on the CPU (default on HIP)
     bool prefill_experts_gpu = false;
 #endif
-    int prefill_stage_slots = 320;      // --prefill-stage-slots N: experts the staging area holds (one MoE layer at a time)
+    bool dense_fp8 = true;              // --dense-fp8 0|1: dense weights that are exactly e4m3 x 2^k per block of 32 (the
+                                        // qscale'd checkpoint) stored as FP8_B32 - same values, ~half the bytes
+    int prefill_stage_slots = -1;       // --prefill-stage-slots N|auto: experts the staging area holds (one MoE layer at a
+                                        // time); -1 auto = every expert a layer can miss (all but the fewest it keeps cached)
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
     std::string mtp_dir;                // optional Safetensors dir supplying MTP head for GGUF models
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true
