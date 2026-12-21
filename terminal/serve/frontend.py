@@ -721,6 +721,15 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
     received order. IDs are private to this conversion and never reach the template.
     """
     _name_tool_results(messages)
+    if _FAMILY == "nemochonk":
+        # Mistral 5 NemoChonk: the dialect orders results itself by mistral_common's own rule (nemochonk_dialect), so the
+        # ids go through to it as tool_call_id / id instead of being dropped here
+        for message in messages:
+            if "_call_id" in message:
+                message["tool_call_id"] = message.pop("_call_id")
+            for call in message.get("tool_calls") or []:
+                call["id"] = call.pop("_call_id", None)
+        return
     i = 0
     while i < len(messages):
         if messages[i]["role"] != "tool":
@@ -765,9 +774,10 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                 fn = c.get("function", c)
                 if not isinstance(fn, dict):
                     raise ValueError("tool_calls must be a list of objects (each with a \"function\" object)")
-                calls.append({"function": {"name": fn.get("name"),
-                                           "arguments": tool_arguments(fn.get("arguments"), declared_parameters(req.get("tools"), fn.get("name")))},
-                              "_call_id": c.get("id")})
+                # NemoChonk: the arguments as the client sent them - its dialect normalizes them as mistral_common does
+                args = (fn.get("arguments") if _FAMILY == "nemochonk" else
+                        tool_arguments(fn.get("arguments"), declared_parameters(req.get("tools"), fn.get("name"))))
+                calls.append({"function": {"name": fn.get("name"), "arguments": args}, "_call_id": c.get("id")})
             out["tool_calls"] = calls
         messages.append(out)
     _order_chat_tool_results(messages)

@@ -1,3 +1,25 @@
+> **This fork: Mistral 5 Nano (NemoChonk-Nano-95B-A7B) on a single Radeon AI PRO R9700, Windows.**
+> A fork of Strata's NemoChonk engine work (PR #10138 and the HIP port), branched from Strata's
+> `feat/nemochonk-nano-95b` history (merge `baf8bbfc0`), not from the current `main`. It runs the **official weights as
+> released** (BF16 dense + MXFP4 experts, no requantization) at ~60-90 tok/s at short context and ~59 tok/s at ~500K on
+> one 32 GB R9700 with 72 GB of RAM. Quality is measured, not eyeballed: logits vs a float32 reference (mean KL 5.3e-4,
+> top-1 510/512), a 500K-token needle test (38/38), the chat prompt token-for-token equal to Mistral's own encoder
+> (mistral_common), and the 8-bit KV cache inside the engine's own noise band at 131K/299K.
+>
+> - Results, configuration and evidence limits: [docs/benchmarks/2026-12-21-nemochonk-nano-r9700-windows.md](docs/benchmarks/2026-12-21-nemochonk-nano-r9700-windows.md)
+> - Build and run on Windows / R9700: [docs/NEMOCHONK.md](docs/NEMOCHONK.md#agent-installation--windows--radeon-ai-pro-r9700)
+> - Exactness tests: `engine/src/nemochonk/tests/` and `terminal/serve/test_nemochonk_*.py` (set `FAKE_NC_TEKKEN` to the
+>   model's `tekken.json`; without it they are skipped)
+> - Tuned on one machine (R9700 32 GB, Ryzen 5 5600X, 72 GB DDR4). A 16 GB RX 9070 XT is the same chip but holds far
+>   fewer experts in VRAM, so expect it to be slower. No support promises; issues and PRs welcome.
+>
+> **Credits:** Strata (MIT, Niko1221 and contributors) and the authors of PR #10138 and the HIP port; Mistral for the
+> open weights (Mistral 5 Ecosystem Open-Weight License - the weights are not part of this repository); Anthropic's
+> Claude Code, which did most of the engineering under the fork author's direction and review. The original Strata README
+> follows.
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">

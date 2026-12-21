@@ -10,6 +10,8 @@ Author: Ruben Torney
 
 Full `512 -> 256K` RTX 3090 (`PL 280W`) benchmark report: [2026-12-17-nemochonk-nano-95b-rtx3090-pl280w.md](benchmarks/2026-12-17-nemochonk-nano-95b-rtx3090-pl280w.md).
 
+For the Windows HIP / Radeon AI PRO R9700 configuration and the 2026-12-21 FP8 and Q8 KV measurements, see the [Windows R9700 report](benchmarks/2026-12-21-nemochonk-nano-r9700-windows.md). FP8 dense storage is value-preserving only for exactly representable qscale matrices; it does not make output bit-identical. Q8 KV is a lossy option, with the controlled comparison and its caveats documented in that report.
+
 ---
 
 ## Multi-GPU, Multi-SM CUDA & Cross-CPU Compatibility Matrix
@@ -75,6 +77,53 @@ Or integrated into the main Strata engine build (`-DSTRATA_BUILD_NEMOCHONK=ON`).
 
 ---
 
+## Agent installation — Windows / Radeon AI PRO R9700
+
+Use this section for an agent performing a source-checkout setup. It does not
+describe the released Strata app or Terminal installer.
+
+Prerequisites:
+- Windows 10/11 64-bit with a current AMD driver.
+- HIP/TheRock toolchain and development headers, CMake 3.24+, Ninja, a C++20
+  host compiler, and Git; follow the [AMD HIP guide](AMD_HIP.md#build).
+- Official NemoChonk model files supplied separately. Do not add weights to the
+  repository.
+
+From the repository root, configure, build, and validate the standalone HIP engine:
+
+```bat
+cmake -S engine/src/nemochonk -B build-up-hip -G Ninja ^
+  -DCMAKE_BUILD_TYPE=Release -DNEMOCHONK_HIP=ON ^
+  -DCMAKE_HIP_ARCHITECTURES=gfx1201
+cmake --build build-up-hip -j
+ctest --test-dir build-up-hip --output-on-failure
+```
+
+Supply compiler and SDK paths through the environment. Do not commit local
+paths or environment scripts. For the exactness tests, set `FAKE_NC_TEKKEN` to an
+operator-supplied `tekken.json` (do not commit its path); without it they are skipped:
+
+```bat
+python -m unittest serve.test_nemochonk_tokenizer serve.test_nemochonk_serve_e2e   :: from terminal\
+python engine\src\nemochonk\tests\test_engine_chat_encode.py   :: the engine's own HTTP server prompt vs mistral_common
+python engine\src\nemochonk\tests\test_serve_proto.py          :: the --serve protocol vs Strata serve's parser
+```
+
+Run with an operator-supplied model directory:
+
+```bat
+build-up-hip\strata-nemochonk.exe --model <official-safetensors-dir> ^
+  --host 127.0.0.1 --port 8095 --served-model-name nemochonk-nano ^
+  --ctx 400000 --kv q8 --chunk 4096 --elastic 1 ^
+  --mtp 1 --mtp-depth 3 --mtp-adaptive 1 --cpu-threads 6 ^
+  --vram-reserve-gb 1.0 --mtp-draft-vocab 65536
+```
+
+The launch flags are the measured daily configuration, including lossy
+`--kv q8`; see the [Windows R9700 report](benchmarks/2026-12-21-nemochonk-nano-r9700-windows.md)
+for evidence limits. Do not commit credentials, raw prompts, model outputs, or
+weights. Review the official model license before redistribution.
+
 ## Quick Usage
 
 ### 1. Native GGUF (`Q4_K_M`, 55 GiB) with 2x RTX 3090 Peer-Direct, Elastic VMM, or Pipeline
@@ -115,7 +164,7 @@ In **Strata Web UI**, add an OpenAI-compatible connection pointing to `http://12
 - **Unit tests (`nc_unit_test`)**: **21/21 suites PASS** across MXFP4, GDP Householder-3, DSA 256K parallel radix top-2048 (`bad=0` over 65,536 scores), FP8-E4M3 block-32, Strata `S4_K`/`S3_K`/`S2_K` CUDA DP4A (`cos=1.0000000`), all 19 GGUF quant formats (`cos=0.999983-1.000000`), fused Q8_1 epilogues (`0` byte diff), MQA-16 Shared-KV (`cos=0.9999987`), Peer Direct Signal (`L=768` & `L=4096`, timeout/abort), Q8_1 subnormal guards, non-finite router top-k, Prefix KV invalidation, Elastic CUDA VMM borrow/return, 1:1 Peer balanced placement, GPU-side sampling, WMMA TC grouped MXFP4 (`cos=1.0000000`, `3.80x` on RTX 3090), and `mmproj` guard.
 - **TUI & serve unit tests**: `PYTHONPATH=terminal python3 -m unittest tests.test_setup_nemochonk -v` -> **22/22 PASS**.
 - **FP32 NumPy parity**: `block_00..04` real-weight taps verified at `cos = 0.9999943 - 0.9999951`.
-- **Bit-exact greedy parity**: `diff -u` verified **0 diff** between `eprof=0` vs `eprof=1`, `1x GPU` vs `2x GPU Peer-Direct`, `BF16 Base` vs `BF16 MTP`, and `Q4_K_M Base` vs `Q4_K_M + --mtp-dir` (equal-slot, 3/3 prompts).
+- **Bit-exact greedy parity (specific CUDA fixtures only)**: `diff -u` verified **0 diff** between `eprof=0` vs `eprof=1`, `1x GPU` vs `2x GPU Peer-Direct`, `BF16 Base` vs `BF16 MTP`, and `Q4_K_M Base` vs `Q4_K_M + --mtp-dir` (equal-slot, 3/3 prompts). These fixture results are not a guarantee of deterministic output across runs or hardware; see the Windows R9700 report for current run-to-run variation.
 - **Live HTTP `tools` & Prefix Cache**: verified `finish_reason: "tool_calls"` and `71.4x` prefill speedup on a `10,818`-token multi-turn prompt.
 - **Strata CI gates**: `check_no_ggml.py` (sources + both binaries CLEAN), `check_no_mmq.py` (CLEAN), `check_isa_guard.py` (`0` wide-ISA violations across 4,436 functions), `check_links.py` (CLEAN), and **0 register spills across `sm_75;80;86;89;90;120a`**.
 

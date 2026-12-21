@@ -2,21 +2,26 @@
 // Connects directly to Strata Web UI (app/host openai-chat provider), strata bench, and any OpenAI client with zero third-party deps.
 #pragma once
 
+#ifndef NC_HTTP_SERVER_HOST_ONLY
 #include "nc_engine.hpp"
+#endif
 #include "nc_tekken.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <random>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -69,14 +74,17 @@ struct JVal {
     enum Type { Null, Bool, Num, Str, Arr, Obj } type = Null;
     bool b = false;
     double n = 0.0;
+    std::string raw;
     std::string s;
     std::vector<JVal> arr;
-    std::map<std::string, JVal> obj;
+    std::vector<std::pair<std::string, JVal>> obj;
 
     const JVal* get(const std::string& k) const {
         if (type != Obj) return nullptr;
-        auto it = obj.find(k);
-        return (it != obj.end()) ? &it->second : nullptr;
+        for (const auto& kv : obj) {
+            if (kv.first == k) return &kv.second;
+        }
+        return nullptr;
     }
     std::string as_str(const std::string& def = "") const { return type == Str ? s : def; }
     double as_num(double def = 0.0) const { return type == Num ? n : def; }
@@ -151,9 +159,100 @@ struct JVal {
     }
 };
 
+// Python's json.dumps(..., ensure_ascii=False) formatting for a parsed JSON value.
+static inline std::string py_json_number(const JVal& v) {
+    const bool special = v.raw == "NaN" || v.raw == "Infinity" || v.raw == "-Infinity";
+    if (!special && v.raw.find_first_of(".eE") == std::string::npos) {
+        if (v.raw.size() > 1 && v.raw[0] == '-' &&
+            v.raw.find_first_not_of('0', 1) == std::string::npos) return "0";
+        return v.raw;
+    }
+    if (std::isnan(v.n)) return "NaN";
+    if (std::isinf(v.n)) return std::signbit(v.n) ? "-Infinity" : "Infinity";
+    if (v.n == 0.0) return std::signbit(v.n) ? "-0.0" : "0.0";
+
+    const bool negative = std::signbit(v.n);
+    const double magnitude = negative ? -v.n : v.n;
+    char buffer[128];
+    const auto converted = std::to_chars(buffer, buffer + sizeof(buffer), magnitude,
+                                         std::chars_format::general);
+    if (converted.ec != std::errc()) return v.raw;
+    std::string text(buffer, converted.ptr);
+    const size_t epos = text.find_first_of("eE");
+    const std::string mantissa = text.substr(0, epos);
+    const int exponent = epos == std::string::npos ? 0 : std::stoi(text.substr(epos + 1));
+    const size_t dot = mantissa.find('.');
+    const int before = (int)(dot == std::string::npos ? mantissa.size() : dot);
+    std::string digits = mantissa;
+    if (dot != std::string::npos) digits.erase(dot, 1);
+    const size_t first = digits.find_first_not_of('0');
+    if (first == std::string::npos) return negative ? "-0.0" : "0.0";
+    const int decpt = before - (int)first + exponent;
+    digits.erase(0, first);
+    while (digits.size() > 1 && digits.back() == '0') digits.pop_back();
+
+    std::string out;
+    if (-4 < decpt && decpt <= 16) {
+        if (decpt <= 0) {
+            out = "0." + std::string((size_t)(-decpt), '0') + digits;
+        } else if ((size_t)decpt >= digits.size()) {
+            out = digits + std::string((size_t)decpt - digits.size(), '0') + ".0";
+        } else {
+            out = digits.substr(0, (size_t)decpt) + "." + digits.substr((size_t)decpt);
+        }
+    } else {
+        out = digits.substr(0, 1);
+        if (digits.size() > 1) out += "." + digits.substr(1);
+        const int sci_exponent = decpt - 1;
+        out += "e";
+        out += sci_exponent >= 0 ? "+" : "-";
+        const int absolute = sci_exponent >= 0 ? sci_exponent : -sci_exponent;
+        if (absolute < 10) out += "0";
+        out += std::to_string(absolute);
+    }
+    return negative ? "-" + out : out;
+}
+
+static inline void py_json_dumps_to(std::ostringstream& os, const JVal& v) {
+    switch (v.type) {
+        case JVal::Null: os << "null"; break;
+        case JVal::Bool: os << (v.b ? "true" : "false"); break;
+        case JVal::Num: os << py_json_number(v); break;
+        case JVal::Str: JVal::append_escaped(os, v.s); break;
+        case JVal::Arr:
+            os << '[';
+            for (size_t i = 0; i < v.arr.size(); ++i) {
+                if (i > 0) os << ", ";
+                py_json_dumps_to(os, v.arr[i]);
+            }
+            os << ']';
+            break;
+        case JVal::Obj:
+            os << '{';
+            for (size_t i = 0; i < v.obj.size(); ++i) {
+                if (i > 0) os << ", ";
+                JVal::append_escaped(os, v.obj[i].first);
+                os << ": ";
+                py_json_dumps_to(os, v.obj[i].second);
+            }
+            os << '}';
+            break;
+    }
+}
+
+inline std::string py_json_dumps(const JVal& v) {
+    std::ostringstream os;
+    py_json_dumps_to(os, v);
+    return os.str();
+}
+
 struct JParser {
     const std::string& src;
     size_t pos = 0;
+    // strict: only what Python's json.loads accepts (no raw control characters in strings, no unknown escapes, JSON's
+    // number grammar; NaN / Infinity / -Infinity as Python reads them). Used where the parse must agree with json.loads
+    // (a tool call's arguments, nc_chat_prompt.hpp); requests themselves are read leniently.
+    bool strict = false;
 
     void skip_ws() {
         while (pos < src.size()) {
@@ -203,6 +302,7 @@ struct JParser {
         while (pos < src.size()) {
             char c = src[pos++];
             if (c == '"') return true;
+            if (strict && (unsigned char)c < 0x20) return false;
             if (c == '\\') {
                 if (pos >= src.size()) return false;
                 char e = src[pos++];
@@ -220,17 +320,25 @@ struct JParser {
                         if (!parse_hex4(cp)) return false;
                         if (cp >= 0xD800 && cp <= 0xDBFF && pos + 6 <= src.size() &&
                             src[pos] == '\\' && src[pos + 1] == 'u') {
+                            const size_t back = pos;
                             pos += 2;
                             uint32_t lo = 0;
                             if (!parse_hex4(lo)) return false;
                             if (lo >= 0xDC00 && lo <= 0xDFFF) {
                                 cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                            } else {
+                                pos = back;   // not a low surrogate: that escape is a character of its own, read next
                             }
                         }
+                        // a surrogate left unpaired becomes U+FFFD, as mistral_common's encoder (tiktoken) turns it
+                        if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
                         append_utf8(out, cp);
                         break;
                     }
-                    default: out.push_back(e); break;
+                    default:
+                        if (strict) return false;
+                        out.push_back(e);
+                        break;
                 }
             } else {
                 out.push_back(c);
@@ -239,8 +347,25 @@ struct JParser {
         return false;
     }
 
+    // JSON number grammar: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)? ; returns the length matched at pos (0: none)
+    size_t json_number_len() const {
+        size_t i = pos;
+        auto digit = [&](size_t k) { return k < src.size() && src[k] >= '0' && src[k] <= '9'; };
+        if (i < src.size() && src[i] == '-') ++i;
+        if (!digit(i)) return 0;
+        if (src[i] == '0') ++i; else while (digit(i)) ++i;
+        if (i < src.size() && src[i] == '.') { ++i; if (!digit(i)) return 0; while (digit(i)) ++i; }
+        if (i < src.size() && (src[i] == 'e' || src[i] == 'E')) {
+            ++i;
+            if (i < src.size() && (src[i] == '+' || src[i] == '-')) ++i;
+            if (!digit(i)) return 0;
+            while (digit(i)) ++i;
+        }
+        return i - pos;
+    }
+
     bool parse_value(JVal& out, int depth = 0) {
-        if (depth > 64) return false;
+        if (depth > 512) return false;
         skip_ws();
         if (pos >= src.size()) return false;
         char c = src[pos];
@@ -253,6 +378,7 @@ struct JParser {
             ++pos;
             skip_ws();
             if (pos < src.size() && src[pos] == '}') { ++pos; return true; }
+            std::unordered_map<std::string, size_t> index;   // key -> position, once the object is big (no quadratic scan)
             while (pos < src.size()) {
                 skip_ws();
                 std::string k;
@@ -262,7 +388,27 @@ struct JParser {
                 ++pos;
                 JVal v;
                 if (!parse_value(v, depth + 1)) return false;
-                out.obj[std::move(k)] = std::move(v);
+                // a duplicate key keeps its first position and takes the last value (Python's dict)
+                bool replaced = false;
+                if (out.obj.size() >= 16) {
+                    if (index.empty()) {
+                        for (size_t j = 0; j < out.obj.size(); ++j) index.emplace(out.obj[j].first, j);
+                    }
+                    auto it = index.find(k);
+                    if (it != index.end()) { out.obj[it->second].second = std::move(v); replaced = true; }
+                } else {
+                    for (auto& kv : out.obj) {
+                        if (kv.first == k) {
+                            kv.second = std::move(v);
+                            replaced = true;
+                            break;
+                        }
+                    }
+                }
+                if (!replaced) {
+                    if (!index.empty()) index.emplace(k, out.obj.size());
+                    out.obj.emplace_back(std::move(k), std::move(v));
+                }
                 skip_ws();
                 if (pos < src.size() && src[pos] == ',') { ++pos; continue; }
                 if (pos < src.size() && src[pos] == '}') { ++pos; return true; }
@@ -289,7 +435,39 @@ struct JParser {
         if (src.compare(pos, 4, "true") == 0) { out.type = JVal::Bool; out.b = true; pos += 4; return true; }
         if (src.compare(pos, 5, "false") == 0) { out.type = JVal::Bool; out.b = false; pos += 5; return true; }
         if (src.compare(pos, 4, "null") == 0) { out.type = JVal::Null; pos += 4; return true; }
+        if (src.compare(pos, 3, "NaN") == 0) {
+            out.type = JVal::Num;
+            out.n = std::numeric_limits<double>::quiet_NaN();
+            out.raw = "NaN";
+            pos += 3;
+            return true;
+        }
+        if (src.compare(pos, 8, "Infinity") == 0) {
+            out.type = JVal::Num;
+            out.n = std::numeric_limits<double>::infinity();
+            out.raw = "Infinity";
+            pos += 8;
+            return true;
+        }
+        if (src.compare(pos, 9, "-Infinity") == 0) {
+            out.type = JVal::Num;
+            out.n = -std::numeric_limits<double>::infinity();
+            out.raw = "-Infinity";
+            pos += 9;
+            return true;
+        }
         if (c == '-' || (c >= '0' && c <= '9')) {
+            if (strict) {
+                const size_t n = json_number_len();
+                if (n == 0) return false;
+                const std::string lit = src.substr(pos, n);
+                out.type = JVal::Num;
+                out.n = std::strtod(lit.c_str(), nullptr);
+                out.raw = lit;
+                pos += n;
+                return true;
+            }
+            const size_t number_start = pos;
             const char* start = src.c_str() + pos;
             char* endp = nullptr;
             double v = std::strtod(start, &endp);
@@ -297,6 +475,7 @@ struct JParser {
             out.type = JVal::Num;
             out.n = v;
             pos = (size_t)(endp - src.c_str());
+            out.raw = src.substr(number_start, pos - number_start);
             return true;
         }
         return false;
@@ -568,7 +747,6 @@ static inline std::string extract_message_text(const JVal& content_val, std::vec
             if (tp.empty() || tp == "text" || tp == "input_text") {
                 const auto* txt = part.get("text");
                 if (txt && txt->type == JVal::Str) {
-                    if (!out.empty()) out.push_back('\n');
                     out += txt->s;
                 }
             } else if ((tp == "image_url" || tp == "input_image") && out_image_urls) {
@@ -589,6 +767,15 @@ static inline std::string extract_message_text(const JVal& content_val, std::vec
 
 } // namespace http_detail
 
+using http_detail::JVal;
+using http_detail::JParser;
+using http_detail::py_json_dumps;
+
+inline bool nc_build_chat_prompt(const JVal& req, const TekkenTokenizer& tok,
+                                 const std::string& default_effort, std::vector<int>& ids,
+                                 std::vector<std::string>* image_urls, std::string& err);
+
+#ifndef NC_HTTP_SERVER_HOST_ONLY
 inline int run_openai_http_server(NcEngine& eng,
                                   const TekkenTokenizer& tok,
                                   const NcEngineOpts& opts,
@@ -753,46 +940,16 @@ inline int run_openai_http_server(NcEngine& eng,
             continue;
         }
 
-        const JVal* jmsgs = jreq.get("messages");
-        if (!jmsgs || jmsgs->type != JVal::Arr || jmsgs->arr.empty()) {
-            send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Missing messages array\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
+        std::vector<int> prompt_ids;
+        std::vector<std::string> image_urls;
+        std::string prompt_err;
+        if (!nc_build_chat_prompt(jreq, tok, scfg.default_reasoning_effort,
+                                  prompt_ids, &image_urls, prompt_err)) {
+            send_json_response(cli, 400, "Bad Request",
+                "{\"error\":{\"message\":\"" + json_escape(prompt_err) +
+                "\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
             nc_close_sock(cli);
             continue;
-        }
-
-        std::vector<TekkenTokenizer::ChatMessage> msgs;
-        std::vector<std::string> image_urls;
-        msgs.reserve(jmsgs->arr.size());
-        for (const auto& jm : jmsgs->arr) {
-            if (jm.type != JVal::Obj) continue;
-            TekkenTokenizer::ChatMessage m;
-            if (const auto* r = jm.get("role")) m.role = r->as_str("user");
-            if (const auto* c = jm.get("content")) m.content = extract_message_text(*c, &image_urls);
-            if (const auto* rc = jm.get("reasoning_content")) m.reasoning_content = rc->as_str();
-            if (const auto* tcs = jm.get("tool_calls"); tcs && tcs->type == JVal::Arr) {
-                for (const auto& jtc : tcs->arr) {
-                    if (jtc.type != JVal::Obj) continue;
-                    const JVal* jfn = jtc.get("function");
-                    const JVal* src = (jfn && jfn->type == JVal::Obj) ? jfn : &jtc;
-                    TekkenTokenizer::ToolCall tc;
-                    if (const auto* nm = src->get("name")) tc.name = nm->as_str();
-                    if (const auto* ar = src->get("arguments")) {
-                        tc.arguments = (ar->type == JVal::Str) ? ar->s : ar->dump();
-                    }
-                    if (tc.arguments.empty()) tc.arguments = "{}";
-                    if (!tc.name.empty()) m.tool_calls.push_back(std::move(tc));
-                }
-            }
-            msgs.push_back(std::move(m));
-        }
-
-        std::string tools_json;
-        const JVal* jtc_choice = jreq.get("tool_choice");
-        const bool tools_disabled = (jtc_choice && jtc_choice->type == JVal::Str && jtc_choice->s == "none");
-        if (!tools_disabled) {
-            if (const auto* jtools = jreq.get("tools"); jtools && jtools->type == JVal::Arr && !jtools->arr.empty()) {
-                tools_json = jtools->dump();
-            }
         }
 
         bool stream = jreq.get("stream") ? jreq.get("stream")->as_bool(false) : false;
@@ -807,15 +964,6 @@ inline int run_openai_http_server(NcEngine& eng,
         int top_k = jreq.get("top_k") ? jreq.get("top_k")->as_int(scfg.default_top_k) : scfg.default_top_k;
         uint64_t seed = jreq.get("seed") ? (uint64_t)std::llround(jreq.get("seed")->as_num((double)scfg.default_seed)) : scfg.default_seed;
 
-        std::string reasoning_effort = scfg.default_reasoning_effort;
-        if (const auto* re = jreq.get("reasoning_effort")) reasoning_effort = re->as_str(reasoning_effort);
-        if (const auto* ctk = jreq.get("chat_template_kwargs")) {
-            if (const auto* et = ctk->get("enable_thinking")) {
-                if (et->type == JVal::Bool && !et->b) reasoning_effort = "none";
-            }
-            if (const auto* re2 = ctk->get("reasoning_effort")) reasoning_effort = re2->as_str(reasoning_effort);
-        }
-
         std::vector<std::string> stop_seqs;
         if (const auto* js = jreq.get("stop")) {
             if (js->type == JVal::Str && !js->s.empty()) stop_seqs.push_back(js->s);
@@ -826,7 +974,6 @@ inline int run_openai_http_server(NcEngine& eng,
             }
         }
 
-        std::vector<int> prompt_ids = tok.encode_chat_v15_messages(msgs, reasoning_effort, tools_json);
         if ((int)prompt_ids.size() >= opts.max_ctx) {
             send_json_response(cli, 400, "Bad Request", "{\"error\":{\"message\":\"Prompt exceeds configured max_ctx\",\"type\":\"invalid_request_error\"}}", cors_hdrs);
             nc_close_sock(cli);
@@ -1236,4 +1383,8 @@ inline int run_openai_http_server(NcEngine& eng,
     return 0;
 }
 
+#endif
+
 } // namespace strata::nemochonk
+
+#include "nc_chat_prompt.hpp"

@@ -4,6 +4,7 @@
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
 #include "nc_sampling.hpp"
+#include "nc_serve_proto.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -172,6 +173,9 @@ void print_usage() {
         "                         (threshold; default elsewhere). The depth follows timing, so two runs can round\n"
         "                         differently at a near-tie: pin threshold or --mtp-adaptive 0 for output comparisons\n"
         "  --mtp-sample 0|1       Use MTP drafts for --temp > 0 too, via exact speculative sampling (default: 1)\n"
+        "  --mtp-draft-vocab N    MTP drafts choose among the first N token ids only (their LM head reads N rows of\n"
+        "                         output.weight; the verify pass keeps the whole vocabulary, so the output does not\n"
+        "                         change, only acceptance can drop). 0 = whole vocabulary (default), else 1024..vocab\n"
         "  --mmproj PATH          Pixtral GGUF vision projector (mmproj-q8_0.gguf)\n"
         "  --image PATH           Image file to attach to --chat (requires --mmproj)\n"
         "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
@@ -310,6 +314,11 @@ int run_info(const std::string& model_dir) {
 }
 
 int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
+    auto set_expert_stats = [](NcServeDone& d, const NcStats& st) {
+        d.offloaded = st.staged_expert_lookups + st.peer_expert_hits;
+        d.lookups = st.total_expert_lookups >= d.offloaded ? st.total_expert_lookups - d.offloaded : 0;
+        d.hits = st.vram_expert_hits;
+    };
     const auto& cfg = eng.config();
     const auto& pl  = eng.placement();
     std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d\n",
@@ -387,6 +396,13 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
         if (line.empty()) continue;
         if (line == "QUIT" || line == "EXIT") break;
 
+        const std::string reply = nc_serve_control_reply(line);
+        if (!reply.empty()) {
+            std::printf("%s\n", reply.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+
         if (line.rfind("GEN ", 0) == 0) {
             const uint64_t my_seq = cmd.seq;
             sq.stop_requested.store(sq.stop_seq.load(std::memory_order_acquire) >= my_seq,
@@ -457,7 +473,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             }
 
             if (is_stopped()) {
-                std::printf("DONE 0 %zu 0.00 0.00 stopped 0 0 0\n", ids.size());
+                NcServeDone d;
+                d.prompt_tokens = ids.size();
+                d.finish = "stopped";
+                std::printf("%s\n", nc_serve_done_line(d).c_str());
                 std::fflush(stdout);
                 continue;
             }
@@ -469,6 +488,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 std::fflush(stdout);
                 continue;
             }
+
+            std::printf("RESUME %d\n", reused);
+            std::fflush(stdout);
 
             std::mt19937_64 rng(seed);
             std::vector<float> logits;
@@ -513,12 +535,26 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 eng.save_prefix_checkpoint();
             }
             if (stopped_prefill) {
-                std::printf("DONE 0 %zu %.2f 0.00 stopped 0 0 %d\n", ids.size(), pp_ms, reused);
+                NcServeDone d;
+                d.prompt_tokens = ids.size();
+                d.prompt_ms = pp_ms;
+                d.finish = "stopped";
+                d.reused = reused;
+                d.prompt_read = off;
+                set_expert_stats(d, eng.stats());
+                std::printf("%s\n", nc_serve_done_line(d).c_str());
                 std::fflush(stdout);
                 continue;
             }
             if (max_new == 0) {
-                std::printf("DONE 0 %zu %.2f 0.00 length 0 0 %d\n", ids.size(), pp_ms, reused);
+                NcServeDone d;
+                d.prompt_tokens = ids.size();
+                d.prompt_ms = pp_ms;
+                d.finish = "length";
+                d.reused = reused;
+                d.prompt_read = off;
+                set_expert_stats(d, eng.stats());
+                std::printf("%s\n", nc_serve_done_line(d).c_str());
                 std::fflush(stdout);
                 continue;
             }
@@ -611,11 +647,18 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 eng.save_prefix_checkpoint();
             }
             const auto& st = eng.stats();
-            std::printf("DONE %d %zu %.2f %.2f %s %llu %llu %d\n",
-                        gen_cnt, ids.size(), pp_ms, tg_ms, finish,
-                        (unsigned long long)st.mtp_accepted,
-                        (unsigned long long)st.mtp_drafted,
-                        reused);
+            NcServeDone d;
+            d.generated = gen_cnt;
+            d.prompt_tokens = ids.size();
+            d.prompt_ms = pp_ms;
+            d.decode_ms = tg_ms;
+            d.finish = finish;
+            d.drafts_accepted = st.mtp_accepted;
+            d.drafts_offered = st.mtp_drafted;
+            d.reused = reused;
+            d.prompt_read = off;
+            set_expert_stats(d, st);
+            std::printf("%s\n", nc_serve_done_line(d).c_str());
             std::fflush(stdout);
         }
     }
@@ -761,6 +804,14 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-dir" || a == "--mtp-gguf") { opts.mtp_dir = nx(); opts.load_mtp = true; }
         else if (a == "--mtp-depth") opts.mtp_depth = std::atoi(nx().c_str());
         else if (a == "--mtp-adaptive") opts.mtp_adaptive = (std::atoi(nx().c_str()) != 0);
+        else if (a == "--mtp-draft-vocab") {
+            const int v = std::atoi(nx().c_str());
+            if (v != 0 && v < 1024) {
+                std::fprintf(stderr, "--mtp-draft-vocab %d: expected 0 (whole vocabulary) or at least 1024\n", v);
+                return 2;
+            }
+            opts.mtp_draft_vocab = v;
+        }
         else if (a == "--mtp-policy") {
             const std::string v = nx();
             if (v == "cost") opts.mtp_policy = 1;

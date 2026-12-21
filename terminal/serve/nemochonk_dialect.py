@@ -26,11 +26,11 @@ _MAX_ARGS_CHARS = 512 * 1024
 EFFORT = {
     "none": None,
     "off": None,
-    "minimal": None,
-    "disabled": None,
+    "minimal": "low",     # this tokenizer takes only low / high / max (mistral_common's model settings); Pi and the engine
+    "disabled": None,     # map minimal -> low and medium -> high the same way
     "false": None,
     "low": "low",
-    "medium": "medium",
+    "medium": "high",
     "high": "high",
     "xhigh": "max",
     "max": "max",
@@ -38,51 +38,146 @@ EFFORT = {
 }
 
 
+def _text(content) -> str:
+    """A message's content as V15 reads it: a string as it is, a list of parts as its text parts joined with "" (an image
+    part has no text here: this engine reads no pictures)."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(str(p.get("text") or "") for p in content
+                       if isinstance(p, dict) and p.get("type") in (None, "text", "input_text"))
+    return str(content)
+
+
 def render_v15_prompt(
     messages: list[dict],
     tools: list[dict] | None = None,
     reasoning_effort: str = "low",
 ) -> str:
-    """Render OpenAI-style messages into Mistral v15 chat format.
+    """Render OpenAI-style messages using mistral_common's InstructTokenizerV15 layout (2026-12-20).
 
-    Matches `engine/src/nemochonk/nc_tekken.hpp::encode_chat_v15_messages`:
-    `<s>`, `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`, `[MODEL_SETTINGS]...[/MODEL_SETTINGS]`,
-    turns (`[INST]...[/INST]`, assistant + `</s>`, `[TOOL_RESULTS]...[/TOOL_RESULTS]`),
-    and trailing `[THINK][/THINK]` when `reasoning_effort == "none"` and the last message
-    is not from `assistant`.
+    System messages stay in their original positions, tools and model settings
+    precede the first user message, and assistant/tool turns use the V15 markers.
+    The trailing `[THINK][/THINK]` behavior for `reasoning_effort == "none"` is
+    retained for serve's existing effort handling.
     """
+    from mistral_common.protocol.instruct.tool_calls import Tool
+
     parts: list[str] = ["<s>"]
-
-    sys_chunks: list[str] = []
+    rendered_tools = None
     if tools:
-        sys_chunks.append("[AVAILABLE_TOOLS]" + json.dumps(tools, ensure_ascii=False) + "[/AVAILABLE_TOOLS]")
-    for m in messages:
-        if m.get("role") in ("system", "developer") and m.get("content"):
-            sys_chunks.append(str(m["content"]))
-    if sys_chunks:
-        parts.append("[SYSTEM_PROMPT]" + "\n\n".join(sys_chunks) + "[/SYSTEM_PROMPT]")
+        rendered_tools = [
+            tool.model_dump(exclude={"function": {"strict": True}})
+            # serve's frontends hand over function objects ({"name", "description", "parameters"}, frontend.py
+            # strips the OpenAI {"type": "function", "function": ...} envelope): wrap them back for Tool
+            for tool in (Tool.from_openai({"type": "function", "function": fn}) for fn in tools)
+        ]
 
+    settings_chunk = ""
+    # the levels this tokenizer accepts are low / high / max (+ serve's thinking-off "none"); the usual synonyms map onto
+    # them, anything else is refused rather than shown to the model as a setting it never saw
+    reasoning_effort = {"xhigh": "max", "medium": "high", "minimal": "low"}.get(reasoning_effort, reasoning_effort)
+    if reasoning_effort not in (None, "", "none", "low", "high", "max"):
+        raise ValueError(f"reasoning_effort {reasoning_effort!r}: this model takes none, low, high or max")
     if reasoning_effort and reasoning_effort != "none":
-        eff = "max" if reasoning_effort == "xhigh" else reasoning_effort
-        parts.append(f"[MODEL_SETTINGS]{{\"reasoning_effort\": \"{eff}\"}}[/MODEL_SETTINGS]")
+        eff = reasoning_effort
+        settings_chunk = (
+            "[MODEL_SETTINGS]"
+            + json.dumps({"reasoning_effort": eff}, ensure_ascii=False)
+            + "[/MODEL_SETTINGS]"
+        )
 
-    for m in messages:
+    # V15 (mistral_common normalize.py _aggregate_messages) orders each group of tool results by the calls the assistant
+    # groups before it made: the call ids of every assistant group are appended, the list is cleared only after a tool
+    # group (a user or system message in between keeps it); results whose id matches no call keep their order after them.
+    render_messages = list(messages)
+    latest_call_ids: list[str] = []
+    i = 0
+    while i < len(messages):
+        role = messages[i].get("role", "")
+        if role == "assistant":
+            latest_call_ids.extend(tc.get("id") or "null" for tc in messages[i].get("tool_calls") or [])
+        elif role == "tool":
+            end = i
+            while end < len(messages) and messages[end].get("role", "") == "tool":
+                end += 1
+            rank = {call_id: index for index, call_id in enumerate(latest_call_ids)}
+            order = sorted(
+                range(i, end),
+                key=lambda index: rank.get(messages[index].get("tool_call_id") or "null", float("inf")),
+            )
+            render_messages[i:end] = [messages[index] for index in order]
+            latest_call_ids = []
+            i = end
+            continue
+        i += 1
+
+    # V15 (mistral_common's normalizer) merges a run of user messages into one [INST] (non-empty contents joined
+    # with "\n\n") and a run of assistant messages into one turn ending in a single </s>: per message its
+    # [THINK] block then its text, adjacent texts joined with "\n\n", all tool calls after them.
+    merged: list[dict] = []
+    for m in render_messages:
+        role = m.get("role", "")
+        prev = merged[-1] if merged else None
+        if role == "user":
+            text = _text(m.get("content"))
+            if prev is not None and prev["role"] == "user":
+                if text:
+                    prev["content"] = prev["content"] + "\n\n" + text if prev["content"] else text
+                continue
+            merged.append({"role": "user", "content": text})
+        elif role == "assistant":
+            if prev is None or prev["role"] != "assistant":
+                prev = {"role": "assistant", "segments": [], "tool_calls": []}
+                merged.append(prev)
+            if m.get("reasoning_content"):
+                prev["segments"].append(("think", m["reasoning_content"]))
+            if _text(m.get("content")):
+                prev["segments"].append(("text", _text(m.get("content"))))
+            prev["tool_calls"].extend(m.get("tool_calls") or [])
+        else:
+            merged.append(m)
+
+    first_user_seen = False
+    for m in merged:
         role = m.get("role", "")
         if role in ("system", "developer"):
+            content = m.get("content")
+            if content is not None:
+                parts.append(f"[SYSTEM_PROMPT]{_text(content)}[/SYSTEM_PROMPT]")
             continue
-        content = m.get("content") or ""
+        if role == "user" and not first_user_seen:
+            first_user_seen = True
+            if rendered_tools is not None:
+                parts.append(
+                    "[AVAILABLE_TOOLS]"
+                    + json.dumps(rendered_tools, ensure_ascii=False)
+                    + "[/AVAILABLE_TOOLS]"
+                )
+            parts.append(settings_chunk)
+        content = _text(m.get("content"))
         if role == "assistant":
-            rc = m.get("reasoning_content") or ""
-            if rc:
-                parts.append(f"[THINK]{rc}[/THINK]")
-            if content:
-                parts.append(str(content))
-            for tc in m.get("tool_calls") or []:
+            last_kind = None
+            for kind, text in m["segments"]:
+                if kind == "think":
+                    parts.append(f"[THINK]{text}[/THINK]")
+                else:
+                    parts.append(("\n\n" if last_kind == "text" else "") + text)
+                last_kind = kind
+            for tc in m["tool_calls"]:
                 fn = tc.get("function") or tc
                 name = fn.get("name", "")
                 args = fn.get("arguments", {})
-                if not isinstance(args, str):
-                    args = json.dumps(args, ensure_ascii=False)
+                if args is None or args == "":
+                    args = {}
+                elif isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except (ValueError, RecursionError):
+                        pass
+                args = json.dumps(args, ensure_ascii=False)
                 parts.append(f"[TOOL_CALLS]{name}[ARGS]{args}")
             parts.append("</s>")
         elif role == "tool":

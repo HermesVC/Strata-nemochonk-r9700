@@ -552,6 +552,12 @@ struct TekkenTokenizer {
     struct ToolCall {
         std::string name;
         std::string arguments;
+        std::string id;
+    };
+
+    struct ChatSegment {
+        enum Kind { Text, Think } kind = Text;
+        std::string text;
     };
 
     struct ChatMessage {
@@ -559,32 +565,46 @@ struct TekkenTokenizer {
         std::string content;
         std::string reasoning_content;
         std::vector<ToolCall> tool_calls;
+        std::string tool_call_id;
+        std::vector<ChatSegment> segments;
     };
 
     static std::vector<ChatMessage> normalize_v15_messages(const std::vector<ChatMessage>& messages) {
         std::vector<ChatMessage> norm;
         norm.reserve(messages.size());
         for (const auto& m : messages) {
-            if (m.role == "system" || m.role == "developer") continue;
-            const std::string eff_role =
+            if (m.role == "system" || m.role == "developer") {
+                norm.push_back(m);
+                continue;
+            }
+            const std::string role =
                 (m.role == "assistant") ? "assistant" : ((m.role == "tool") ? "tool" : "user");
-            if (!norm.empty() && norm.back().role == eff_role &&
-                (eff_role == "user" || eff_role == "assistant")) {
-                auto& prev = norm.back();
-                if (!m.content.empty()) {
-                    if (!prev.content.empty()) prev.content += "\n\n";
-                    prev.content += m.content;
+            ChatMessage copy = m;
+            copy.role = role;
+            copy.segments.clear();
+            if (role == "assistant") {
+                if (!m.reasoning_content.empty()) {
+                    copy.segments.push_back({ChatSegment::Think, m.reasoning_content});
                 }
-                if (eff_role == "assistant") {
-                    if (!m.reasoning_content.empty()) {
-                        if (!prev.reasoning_content.empty()) prev.reasoning_content += "\n\n";
-                        prev.reasoning_content += m.reasoning_content;
+                if (!m.content.empty()) {
+                    copy.segments.push_back({ChatSegment::Text, m.content});
+                }
+            }
+            if (!norm.empty() && norm.back().role == role &&
+                (role == "user" || role == "assistant")) {
+                auto& previous = norm.back();
+                if (role == "user") {
+                    if (!copy.content.empty()) {
+                        if (!previous.content.empty()) previous.content += "\n\n";
+                        previous.content += copy.content;
                     }
-                    prev.tool_calls.insert(prev.tool_calls.end(), m.tool_calls.begin(), m.tool_calls.end());
+                } else {
+                    previous.segments.insert(previous.segments.end(),
+                                             copy.segments.begin(), copy.segments.end());
+                    previous.tool_calls.insert(previous.tool_calls.end(),
+                                               copy.tool_calls.begin(), copy.tool_calls.end());
                 }
             } else {
-                ChatMessage copy = m;
-                copy.role = eff_role;
                 norm.push_back(std::move(copy));
             }
         }
@@ -594,76 +614,119 @@ struct TekkenTokenizer {
     std::vector<int> encode_chat_v15_messages(const std::vector<ChatMessage>& messages,
                                               const std::string& reasoning_effort = "low",
                                               const std::string& tools_json = "") const {
+        // V15 (mistral_common normalize.py _aggregate_messages) orders each run of tool results by the calls of the
+        // assistant groups before it: their call ids are appended, the list is cleared only after a run of results (a
+        // user or system message in between keeps it). Results whose id matches no call keep their order after them.
+        std::vector<ChatMessage> ordered = messages;
+        std::vector<std::string> latest_call_ids;
+        size_t i = 0;
+        while (i < ordered.size()) {
+            const std::string role = ordered[i].role;
+            if (role == "assistant") {
+                for (const auto& call : ordered[i].tool_calls) {
+                    latest_call_ids.push_back(call.id.empty() ? "null" : call.id);
+                }
+            } else if (role == "tool") {
+                size_t end = i;
+                while (end < ordered.size() && ordered[end].role == "tool") ++end;
+                const size_t unmatched = static_cast<size_t>(-1);
+                auto rank = [&](const std::string& id) -> size_t {
+                    const std::string key = id.empty() ? "null" : id;
+                    for (size_t j = latest_call_ids.size(); j > 0; --j) {
+                        if (latest_call_ids[j - 1] == key) return j - 1;
+                    }
+                    return unmatched;
+                };
+                std::vector<size_t> order(end - i);
+                for (size_t j = 0; j < order.size(); ++j) order[j] = j;
+                std::stable_sort(order.begin(), order.end(), [&](size_t left, size_t right) {
+                    return rank(ordered[i + left].tool_call_id) < rank(ordered[i + right].tool_call_id);
+                });
+                std::vector<ChatMessage> run;
+                run.reserve(order.size());
+                for (size_t index : order) run.push_back(std::move(ordered[i + index]));
+                for (size_t j = 0; j < run.size(); ++j) ordered[i + j] = std::move(run[j]);
+                latest_call_ids.clear();
+                i = end;
+                continue;
+            }
+            ++i;
+        }
+
+        const std::vector<ChatMessage> norm = normalize_v15_messages(ordered);
+
         std::vector<int> ids;
         ids.push_back(ID_BOS);
-        std::string sys_combined;
-        for (const auto& m : messages) {
-            if (m.role == "system" || m.role == "developer") {
-                if (!sys_combined.empty()) sys_combined += "\n\n";
-                sys_combined += m.content;
-            }
-        }
-        if (!tools_json.empty() || !sys_combined.empty()) {
-            ids.push_back(ID_SYS);
-            if (!tools_json.empty()) {
-                ids.push_back(ID_AVAIL_TOOLS);
-                auto tids = encode_plain(tools_json);
-                ids.insert(ids.end(), tids.begin(), tids.end());
-                ids.push_back(ID_AVAIL_TOOLS_END);
-                if (!sys_combined.empty()) {
-                    auto sep = encode_plain("\n\n");
-                    ids.insert(ids.end(), sep.begin(), sep.end());
-                }
-            }
-            if (!sys_combined.empty()) {
-                auto sids = encode_plain(sys_combined);
-                ids.insert(ids.end(), sids.begin(), sids.end());
-            }
-            ids.push_back(ID_SYS_END);
-        }
-        if (!reasoning_effort.empty() && reasoning_effort != "none") {
-            std::string eff = (reasoning_effort == "xhigh") ? "max" : reasoning_effort;
+        auto append_plain = [&](const std::string& text) {
+            auto plain = encode_plain(text);
+            ids.insert(ids.end(), plain.begin(), plain.end());
+        };
+        auto append_settings = [&]() {
+            if (reasoning_effort.empty() || reasoning_effort == "none") return;
+            std::string effort = reasoning_effort;
+            if (effort == "xhigh") effort = "max";
+            else if (effort == "medium") effort = "high";
+            else if (effort == "minimal") effort = "low";
             ids.push_back(ID_SETTINGS);
-            std::string js = "{\"reasoning_effort\": \"" + json_escape_str(eff) + "\"}";
-            auto jids = encode_plain(js);
-            ids.insert(ids.end(), jids.begin(), jids.end());
+            append_plain("{\"reasoning_effort\": \"" + json_escape_str(effort) + "\"}");
             ids.push_back(ID_SETTINGS_END);
-        }
-        const auto norm_msgs = normalize_v15_messages(messages);
-        for (const auto& m : norm_msgs) {
-            if (m.role == "assistant") {
-                if (!m.reasoning_content.empty()) {
-                    ids.push_back(ID_THINK);
-                    auto rids = encode_plain(m.reasoning_content);
-                    ids.insert(ids.end(), rids.begin(), rids.end());
-                    ids.push_back(ID_THINK_END);
+        };
+
+        bool first_user_seen = false;
+        for (const auto& message : norm) {
+            if (message.role == "system" || message.role == "developer") {
+                ids.push_back(ID_SYS);
+                append_plain(message.content);
+                ids.push_back(ID_SYS_END);
+                continue;
+            }
+            if (message.role == "user" && !first_user_seen) {
+                first_user_seen = true;
+                if (!tools_json.empty()) {
+                    ids.push_back(ID_AVAIL_TOOLS);
+                    append_plain(tools_json);
+                    ids.push_back(ID_AVAIL_TOOLS_END);
                 }
-                if (!m.content.empty()) {
-                    auto aids = encode_plain(m.content);
-                    ids.insert(ids.end(), aids.begin(), aids.end());
+                append_settings();
+            }
+            if (message.role == "assistant") {
+                // Adjacent texts are one text "a\n\nb", encoded in one piece: BPE merges across the joins
+                // ("x  " + "\n\n" is not the tokens of "x  \n\n").
+                std::string text;
+                bool have_text = false;
+                for (const auto& segment : message.segments) {
+                    if (segment.kind == ChatSegment::Think) {
+                        if (have_text) append_plain(text);
+                        text.clear();
+                        have_text = false;
+                        ids.push_back(ID_THINK);
+                        append_plain(segment.text);
+                        ids.push_back(ID_THINK_END);
+                    } else {
+                        if (have_text) text += "\n\n";
+                        text += segment.text;
+                        have_text = true;
+                    }
                 }
-                for (const auto& tc : m.tool_calls) {
+                if (have_text) append_plain(text);
+                for (const auto& call : message.tool_calls) {
                     ids.push_back(ID_TOOL_CALLS);
-                    auto nids = encode_plain(tc.name);
-                    ids.insert(ids.end(), nids.begin(), nids.end());
+                    append_plain(call.name);
                     ids.push_back(ID_ARGS);
-                    auto arids = encode_plain(tc.arguments);
-                    ids.insert(ids.end(), arids.begin(), arids.end());
+                    append_plain(call.arguments);
                 }
                 ids.push_back(ID_EOS);
-            } else if (m.role == "tool") {
+            } else if (message.role == "tool") {
                 ids.push_back(ID_TOOL_RESULTS);
-                auto trids = encode_plain(m.content);
-                ids.insert(ids.end(), trids.begin(), trids.end());
+                append_plain(message.content);
                 ids.push_back(ID_TOOL_RESULTS_END);
             } else {
                 ids.push_back(ID_INST);
-                auto uids = encode_plain(m.content);
-                ids.insert(ids.end(), uids.begin(), uids.end());
+                append_plain(message.content);
                 ids.push_back(ID_INST_END);
             }
         }
-        if (reasoning_effort == "none" && !norm_msgs.empty() && norm_msgs.back().role != "assistant") {
+        if (reasoning_effort == "none" && !messages.empty() && messages.back().role != "assistant") {
             ids.push_back(ID_THINK);
             ids.push_back(ID_THINK_END);
         }

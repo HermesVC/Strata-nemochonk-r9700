@@ -200,6 +200,8 @@ struct MoeLayerWeights {
     // every staging copy that may still read it (prompt staging, window staging, promotions), so the stream's FIFO order
     // makes reuse safe - or by the synchronous copy-back of an elastic chunk return (elastic_copy_back), which runs after
     // drain_elastic_gpu has emptied both streams. Moving any of those copies to another stream needs an event between them.
+    // (Promotions on a stream of their own behind such an event were measured 2026-12-21: plain decode 52.9 -> 50.7 tok/s,
+    // the staging copies a layer waits for then share PCIe with the promotions. Kept on copy_stream.)
     // --host-experts exclusive: the host arena holds only the experts that are not in VRAM, in fixed-size host slots, plus
     // MAX_PROMO_BATCH spare ones (and, with --elastic, one per VRAM slot a growing KV can take back). A promotion copies its victim from the VRAM slot into a spare host slot before the
     // candidate overwrites the slot (both on copy_stream, in that order). The candidate keeps its host slot, which the CPU
@@ -1101,6 +1103,9 @@ struct NcEngine::Impl {
                 const int nb = ((steps / 32) & 1) ? best + 1 : best - 1;
                 if (nb >= 0 && nb <= max_d) return nb;
             }
+            // At depth 0 nothing updates acc[1]: a few early rejections used to park the policy there for a whole answer
+            // (one probe in 64 steps, +0.1 per success). Probe one draft every 8 steps instead (~1 cheap draft per 8 tokens).
+            if (best == 0 && max_d >= 1 && steps % 8 == 0) return 1;
             return best;
         }
         void observe(int d, double wall_ms, int accepted) {
@@ -2894,6 +2899,7 @@ struct NcEngine::Impl {
                 cudaEventRecord(g.ev_stage, g.copy_stream);   // also hands the copies to the GPU at once
                 prof.mark_copy(NcTag::CopyStage, (uint64_t)ns * (uint64_t)m.eb.total());
                 plan.n_stage_tasks = ns;
+                stats.staged_expert_lookups += ns;
                 plan.stage_pkt_slot = spkt;
                 plan.n_staged = ns;
                 if (map_tasks) {
@@ -3054,6 +3060,7 @@ struct NcEngine::Impl {
                 if (!cb.empty() && stage_ok && m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 &&
                     (int)staged_experts.size() < g.stage_slots && (!window_stage || cpu_experts >= window_stage_keep)) {
                     staged_experts.push_back(e);   // its groups follow the cached ones (below)
+                    stats.staged_expert_lookups += cb.size();
                 } else if (!cb.empty()) {
                     ++cpu_experts;
                     for (size_t i = 0; i < cb.size(); i += 8) {
@@ -5472,9 +5479,14 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
                                 opts_.shortcut_overlap, opts_.promote_thresh, stats_, d > 0);
             cur_h = gl.d_final_h;
             impl_->prof.set_block(-1);   // the head
-            nc_linear_f32(gl.cublas, gl.d_final_h, gl.output_w, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
-            impl_->prof3(NcTag::LmHead, nc_prof_weight_bytes(gl.output_w));
-            nc_argmax_f32(gl.d_logits, cfg_.vocab_size, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            // --mtp-draft-vocab: the draft's head is the first draft_n rows of output.weight (row-major [vocab, H], so a prefix
+            // of the same rows: every logit it computes is the full head's logit of that id); the verify pass below keeps them all
+            NcLinearWeight draft_head = gl.output_w;
+            const int draft_n = (opts_.mtp_draft_vocab > 0) ? std::min(opts_.mtp_draft_vocab, cfg_.vocab_size) : cfg_.vocab_size;
+            draft_head.N = draft_n;
+            nc_linear_f32(gl.cublas, gl.d_final_h, draft_head, gl.d_logits, 1, gl.d_fp8_deq, gl.stream, nullptr, gl.d_act_q8, gl.fp8_deq_elems);
+            impl_->prof3(NcTag::LmHead, nc_prof_weight_bytes(draft_head));
+            nc_argmax_f32(gl.d_logits, draft_n, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
             impl_->prof3(NcTag::Argmax);
             impl_->prof2(NcTag::DraftLogits);
             int pred = 0;

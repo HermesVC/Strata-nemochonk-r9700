@@ -230,3 +230,6 @@ endif()
 if(_nc_standalone OR STRATA_BUILD_TESTS)
   add_test(NAME nc_unit_test COMMAND nc_unit_test)
 endif()
+
+add_executable(nc_serve_proto_test nc_serve_proto_test.cpp)
+add_executable(nc_chat_encode_test nc_chat_encode_test.cpp)

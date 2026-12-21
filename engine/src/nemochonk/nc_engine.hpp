@@ -55,6 +55,10 @@ struct NcEngineOpts {
                                         // (measured step times, per-position acceptance) or by acceptance-EMA thresholds;
                                         // -1 = cost on RDNA4 (gfx12, where it was measured), threshold elsewhere
     bool mtp_sample = true;             // also draft for temperature > 0 (exact speculative sampling, step_mtp_sample)
+    int mtp_draft_vocab = 0;            // --mtp-draft-vocab N: an MTP draft picks its token among the first N ids only (a
+                                        // prefix view of output.weight's rows: the draft's LM head reads N rows instead of
+                                        // the whole vocabulary). The verify pass keeps every id, so the output is exactly
+                                        // what it is without drafts; only acceptance can drop. 0 = the whole vocabulary.
     int lookup_min_match = 0;           // --lookup N: suffix-lookup min match (0 = off, 3 = recommended)
     int lookup_max_t = 5;               // --lookup-max-t N: max suffix-lookup draft tokens (1..5)
     bool elastic = false;               // --elastic: CUDA VMM dynamic KV <-> experts borrowing
@@ -78,6 +82,8 @@ struct NcStats {
     uint64_t vram_expert_hits = 0;
     uint64_t peer_expert_hits = 0;
     uint64_t cpu_expert_misses = 0;
+    uint64_t staged_expert_lookups = 0;  // token-expert pairs copied to the GPU over PCIe since the last reset_stats (the
+                                         // --serve DONE line: decode windows; reset_stats after the prompt drops its staging)
     uint64_t lru_promotions = 0;
     uint64_t promo_waits = 0;           // exclusive host experts: plans that waited for an evicted expert's copy back
     uint64_t mtp_drafted = 0;
@@ -90,7 +96,7 @@ struct NcStats {
     uint64_t elastic_returns = 0;
 
     void reset() {
-        total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = lru_promotions = promo_waits = 0;
+        total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = staged_expert_lookups = lru_promotions = promo_waits = 0;
         mtp_drafted = mtp_accepted = mtp_steps = 0;
         lookup_drafted = lookup_accepted = lookup_steps = 0;
         elastic_borrows = elastic_returns = 0;
