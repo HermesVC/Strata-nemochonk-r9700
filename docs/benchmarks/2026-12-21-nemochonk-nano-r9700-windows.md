@@ -58,13 +58,23 @@ ctest --test-dir build-up-hip --output-on-failure
 
 ## Numerics and quantization scope
 
+- What "the weights" are: the checkpoint ships BF16 masters plus a `qscale_weight` per 32-wide block, and Mistral's
+  reference code uses the fake-quantized weight `e4m3(clamp(w / s, -448, 448)) × s`. The loader applies exactly that to
+  every qscale'd tensor in every mode (`--dense-fp8` on or off), as does the float32 NumPy reference the KL numbers are
+  measured against. So "BF16" below means the BF16 *storage* of those effective weights, not the raw masters (GGUFs that
+  drop qscale are a few percent RMS off them). On this checkpoint (scan of all 112 qscale'd tensors, 1.3 B weights):
+  every scale is a positive power of two, max |w / s| is exactly 448, so the clamp never fires and no block is zeroed.
 - `--dense-fp8` packs a matrix only when every value is exactly representable
   as `E4M3 × 2^k` under its block scale. If any block fails that check, the
   matrix remains BF16; tensors without a scale also remain BF16. The reported
   pack/unpack and prefill checks had zero differences.
 - This is **lossless weight storage**, not bit-identical inference. FP8 decode
   uses a different FP32 summation order, and MoE atomic reductions make
-  repeated runs differ even without FP8.
+  repeated runs differ even without FP8. The atomics (float `atomicAdd` of the
+  10 expert outputs into the latent accumulator, unordered) have no formal
+  bound; their measured size is the BF16-vs-BF16 control below (mean KL ~8e-4,
+  top-1 ~99 % at 131K-299K). A fixed-order reduction would make runs
+  bit-reproducible; it is not implemented.
 - The final report's en512 one-token decode gate against the FP32 reference
   recorded KL mean `5.34e-4`, median `3.6e-5`, p99 `5.7e-3`, and top-1
   `510/512`. The same report records `4.8e-4` and `510/512` after MXFP8.
