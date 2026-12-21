@@ -13,7 +13,7 @@
 | Measured binary | `bin-final` snapshot; SHA-256 `98ec1f035f510ec3a95886387afdf265e0f82ec63c40b5e8f3b11de439798386` |
 | GPU | AMD Radeon AI PRO R9700, gfx1201, 32 GB |
 | CPU / RAM | Ryzen 5 5600X, 72 GB DDR4 |
-| OS / runtime | Windows 10, HIP/TheRock; the exact driver version was not recorded in the final report |
+| OS / runtime | Windows 10 22H2, HIP/TheRock; AMD Software 26.12.1, display driver 32.0.32031.5009 (driver date 2026-12-13; read after the runs, no driver change known during them) |
 | Model | Official `mistralai/NemoChonk-Nano-95B-A7B-Preview` safetensors, BF16 + MXFP4 |
 
 The model weights are not included in this repository. The exact checkpoint
@@ -143,7 +143,7 @@ standardized speed comparison or evidence of superiority over other engines.
   documentation change.
 - The needle fixture uses invented facts. Raw prompts, model outputs, local
   paths, environment scripts, and credentials are intentionally excluded.
-- Exact model revision/file hashes and the driver version remain to be filled
-  in if the publication requires them.
+- Exact model revision/file hashes remain to be filled in if the publication
+  requires them.
 - The Q8 KV result is a controlled comparison against engine noise, not a
   guarantee for every prompt, context length, or hardware configuration.
