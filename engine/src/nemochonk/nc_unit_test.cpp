@@ -302,9 +302,9 @@ static bool test_gdp_recurrence_wave_vs_block() {
     return ok;
 }
 
-// The prompt-chunk GDP kernels give the bits of the kernels they replace: the convolution cut into segments (output and carried
-// state), the recurrence with its scalars computed ahead (output and state).
-static bool test_gdp_prompt_bitwise() {
+// The prompt-chunk GDP kernels: the convolution cut into segments gives the bits of the one it replaces (output and carried state); the
+// recurrence 8 tokens at a time is as close to fp64 as the token-by-token kernel.
+static bool test_gdp_prompt() {
     const int H = 24, dk = 128, dv = 64, hh = 3, DQ = H * dk, DK = H * hh * dk, DV = H * hh * dv;
     std::mt19937 rng(777);
     std::normal_distribution<float> nd(0.0f, 0.6f);
@@ -326,6 +326,19 @@ static bool test_gdp_prompt_bitwise() {
         __nv_bfloat16* st0 = up((size_t)C * 3);
         std::vector<uint8_t> out[2], state[2], rout[2], rstate[2];
         double ms[4] = {};
+        // the engine's layout: one row per token holding q, k, v, decay and beta (the new kernels read it in place)
+        const int S = DQ + DK + DV + H + H * hh;
+        __nv_bfloat16* fused; cudaMalloc(&fused, (size_t)T * S * 2);
+        {
+            std::vector<uint16_t> f((size_t)T * S);
+            size_t col = 0;
+            for (auto [src, n] : {std::pair<__nv_bfloat16*, int>{q, DQ}, {k, DK}, {v, DV}, {dec, H}, {bet, H * hh}}) {
+                const std::vector<uint8_t> h = down(src, (size_t)T * n * 2);
+                for (int t = 0; t < T; ++t) std::memcpy(&f[(size_t)t * S + col], &h[(size_t)t * n * 2], (size_t)n * 2);
+                col += (size_t)n;
+            }
+            cudaMemcpy(fused, f.data(), f.size() * 2, cudaMemcpyHostToDevice);
+        }
         auto timed = [&](double& best, auto&& fn, auto&& reset) {
             for (int rep = 0; rep < 3; ++rep) {
                 reset(); cudaDeviceSynchronize();
@@ -349,28 +362,119 @@ static bool test_gdp_prompt_bitwise() {
         for (int impl = 0; impl < 2; ++impl) {
             timed(ms[impl], [&] {
                 if (impl == 0) nc_gdp_conv1d_silu_qkv(q, oq, sq, wq, DQ, k, ok_, sk, wk, DK, v, ov, sv, wv, DV, T, nullptr);
-                else           nc_gdp_conv_prompt(q, oq, sq, wq, DQ, k, ok_, sk, wk, DK, v, ov, sv, wv, DV, T, nullptr);
+                else           nc_gdp_conv_prompt(fused, oq, sq, wq, DQ, fused + DQ, ok_, sk, wk, DK, fused + DQ + DK, ov, sv, wv, DV, T, S, nullptr);
             }, [&] { cudaMemcpy(st, st0, (size_t)C * 3 * 2, cudaMemcpyDeviceToDevice); cudaMemset(o, 0xFF, (size_t)T * C * 2); });
             out[impl] = down(o, (size_t)T * C * 2); state[impl] = down(st, (size_t)C * 3 * 2);
         }
         for (int outer = 0; outer < 2; ++outer) {
             for (int impl = 0; impl < 2; ++impl) {
                 timed(ms[2 + impl], [&] {
-                    nc_gdp_recurrence(oq, ok_, ov, dec, bet, A, dt, ssm, ro, T, H, dk, dv, hh, -1e30f, nullptr, nullptr, false, outer == 1, 1,
-                                      impl ? sc : nullptr);
+                    nc_gdp_recurrence(oq, ok_, ov, impl ? fused + C : dec, impl ? fused + C + H : bet, A, dt, ssm, ro, T, H, dk, dv, hh, -1e30f, nullptr,
+                                      nullptr, false, outer == 1, 1, impl ? sc : nullptr, impl ? S : 0);
                 }, [&] { cudaMemcpy(ssm, ssm0, hs.size() * 4, cudaMemcpyDeviceToDevice); cudaMemset(ro, 0xFF, (size_t)T * H * dv * 2); });
                 rout[impl] = down(ro, (size_t)T * H * dv * 2); rstate[impl] = down(ssm, hs.size() * 4);
             }
-            const bool pass = out[0] == out[1] && state[0] == state[1] && rout[0] == rout[1] && rstate[0] == rstate[1];
+            // the recurrence against fp64, two heads (a short run of them for the longest T)
+            double eo[2] = {}, es[2] = {}, no = 0, ns = 0;
+            {
+                const std::vector<uint8_t> hk = down(ok_, (size_t)T * DK * 2), hq = down(oq, (size_t)T * DQ * 2), hv = down(ov, (size_t)T * DV * 2),
+                                           hd = down(dec, (size_t)T * H * 2), hb = down(bet, (size_t)T * H * hh * 2);
+                auto at = [](const std::vector<uint8_t>& b, size_t i) { return (double)bf16_to_f32(reinterpret_cast<const uint16_t*>(b.data())[i]); };
+                for (const int h : {0, 13}) {
+                    std::vector<double> S(hs.begin() + (ptrdiff_t)h * dv * dk, hs.begin() + (ptrdiff_t)(h + 1) * dv * dk);
+                    for (int t = 0; t < T; ++t) {
+                        const size_t th = (size_t)t * H + h;
+                        const double d = std::exp(-std::exp((double)hA[h]) * std::log1p(std::exp(at(hd, th) + hdt[h])));
+                        for (double& x : S) x *= d;
+                        for (int j = 0; j < hh; ++j) {
+                            const size_t kh = outer ? ((size_t)t * hh + j) * H + h : th * hh + j;
+                            double n = 1e-6, K[128];
+                            for (int i = 0; i < dk; ++i) { K[i] = at(hk, kh * dk + i); n += K[i] * K[i]; }
+                            for (double& x : K) x /= std::sqrt(n);
+                            const double be = 1.0 / (1.0 + std::exp(-at(hb, kh)));
+                            for (int r = 0; r < dv; ++r) {
+                                double m = 0; double* row = &S[(size_t)r * dk];
+                                for (int i = 0; i < dk; ++i) m += row[i] * K[i];
+                                const double e = (at(hv, kh * dv + r) - m) * be;
+                                for (int i = 0; i < dk; ++i) row[i] += e * K[i];
+                            }
+                        }
+                        double n = 1e-6; for (int i = 0; i < dk; ++i) n += at(hq, th * dk + i) * at(hq, th * dk + i);
+                        const double qs = 1.0 / std::sqrt(n * 128.0);
+                        for (int r = 0; r < dv; ++r) {
+                            double o_ = 0; for (int i = 0; i < dk; ++i) o_ += S[(size_t)r * dk + i] * at(hq, th * dk + i) * qs;
+                            for (int m = 0; m < 2; ++m) eo[m] += std::pow(at(rout[m], th * dv + r) - o_, 2);
+                            no += o_ * o_;
+                        }
+                    }
+                    for (int m = 0; m < 2; ++m) for (int i = 0; i < dv * dk; ++i) es[m] += std::pow((double)reinterpret_cast<const float*>(rstate[m].data())[(size_t)h * dv * dk + i] - S[(size_t)i], 2);
+                    for (double x : S) ns += x * x;
+                }
+                for (int m = 0; m < 2; ++m) { eo[m] = std::sqrt(eo[m] / no); es[m] = std::sqrt(es[m] / ns); }
+            }
+            const bool pass = out[0] == out[1] && state[0] == state[1] && eo[1] < 1.02 * eo[0] && es[1] < 5e-7;
             ok = ok && pass;
-            std::printf("[%s] GDP prompt kernels, T=%d %s: conv %s, state %s; recurrence %s, state %s; conv %.3f -> %.3f ms, recurrence %.3f -> %.3f ms\n",
-                        pass ? "PASS" : "FAIL", T, outer ? "hh_outer" : "hh_inner", out[0] == out[1] ? "equal" : "DIFFERS",
-                        state[0] == state[1] ? "equal" : "DIFFERS", rout[0] == rout[1] ? "equal" : "DIFFERS",
-                        rstate[0] == rstate[1] ? "equal" : "DIFFERS", ms[0], ms[1], ms[2], ms[3]);
+            std::printf("[%s] GDP prompt kernels, T=%d %s: conv %s, state %s; recurrence rms error vs fp64: output %.3e (token by token %.3e), state %.1e (%.1e); "
+                        "conv %.3f -> %.3f ms, recurrence %.3f -> %.3f ms\n", pass ? "PASS" : "FAIL", T, outer ? "hh_outer" : "hh_inner",
+                        out[0] == out[1] ? "equal" : "DIFFERS", state[0] == state[1] ? "equal" : "DIFFERS", eo[1], eo[0], es[1], es[0], ms[0], ms[1], ms[2], ms[3]);
         }
         for (void* p : {(void*)q, (void*)k, (void*)v, (void*)wq, (void*)wk, (void*)wv, (void*)dec, (void*)bet, (void*)st0, (void*)o, (void*)st, (void*)ro,
-                        (void*)ssm, (void*)ssm0, (void*)A, (void*)dt, (void*)sc}) cudaFree(p);
+                        (void*)ssm, (void*)ssm0, (void*)A, (void*)dt, (void*)sc, (void*)fused}) cudaFree(p);
     }
+    return ok;
+}
+
+// Two stream reads in one pass give the bytes of two single ones.
+static bool test_wide_read2() {
+    const int T = 37, H = 3072, R = 3;
+    std::mt19937 rng(8);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> st((size_t)T * R * H), par(6);
+    std::vector<uint16_t> nw(2 * H);
+    for (auto& x : st) x = nd(rng);
+    for (auto& x : par) x = nd(rng);
+    for (auto& x : nw) x = f32_to_bf16(1.0f + 0.1f * nd(rng));
+    float *ds, *dp; __nv_bfloat16 *dn, *o;
+    cudaMalloc(&ds, st.size() * 4); cudaMalloc(&dp, 24); cudaMalloc(&dn, nw.size() * 2); cudaMalloc(&o, (size_t)T * H * 4 * 2);
+    cudaMemcpy(ds, st.data(), st.size() * 4, cudaMemcpyHostToDevice); cudaMemcpy(dp, par.data(), 24, cudaMemcpyHostToDevice);
+    cudaMemcpy(dn, nw.data(), nw.size() * 2, cudaMemcpyHostToDevice);
+    const size_t n = (size_t)T * H;
+    nc_wide_read_rmsnorm(ds, dp, dn, o, T, H, R, 1e-5f, nullptr);
+    nc_wide_read_rmsnorm(ds, dp + 3, dn + H, o + n, T, H, R, 1e-5f, nullptr);
+    nc_wide_read2_rmsnorm(ds, {dp, dn, o + 2 * n}, {dp + 3, dn + H, o + 3 * n}, T, H, R, 1e-5f, nullptr);
+    std::vector<uint16_t> h(4 * n);
+    cudaMemcpy(h.data(), o, h.size() * 2, cudaMemcpyDeviceToHost);
+    const bool ok = std::memcmp(h.data(), h.data() + 2 * n, 2 * n * 2) == 0 && h[0] != h[n];
+    std::printf("[%s] two stream reads at once = two single reads\n", ok ? "PASS" : "FAIL");
+    for (void* p : {(void*)ds, (void*)dp, (void*)dn, (void*)o}) cudaFree(p);
+    return ok;
+}
+
+// nc_copy_table: segments of every size around a piece, more of them than one launch takes, land where they should and nowhere else.
+static bool test_copy_table() {
+    const size_t N = 40u << 20;
+    std::vector<uint32_t> src(N / 4), want(N / 4, 0xDEADBEEFu), got(N / 4);
+    std::mt19937 rng(12);
+    for (auto& x : src) x = rng();
+    uint8_t *a, *b;
+    cudaMalloc(&a, N); cudaMalloc(&b, N);
+    cudaMemcpy(a, src.data(), N, cudaMemcpyHostToDevice);
+    cudaMemcpy(b, want.data(), N, cudaMemcpyHostToDevice);
+    std::vector<NcCopySeg> segs;
+    size_t at = 0;
+    for (int i = 0; i < 150; ++i) {
+        const uint32_t bytes = i % 5 == 0 ? 786432u : i % 5 == 1 ? 16u : i % 5 == 2 ? 16384u : i % 5 == 3 ? 16400u : 55296u;
+        const size_t from = (rng() % ((N - bytes) / 16)) * 16;
+        segs.push_back({a + from, b + at, bytes});
+        std::memcpy(reinterpret_cast<uint8_t*>(want.data()) + at, reinterpret_cast<const uint8_t*>(src.data()) + from, bytes);
+        at += bytes + 16;                                   // a 16-byte gap that must stay as it is
+    }
+    nc_copy_table(segs, nullptr);
+    cudaDeviceSynchronize();
+    cudaMemcpy(got.data(), b, N, cudaMemcpyDeviceToHost);
+    cudaFree(a); cudaFree(b);
+    const bool ok = got == want;
+    std::printf("[%s] nc_copy_table: %zu segments, %.1f MB\n", ok ? "PASS" : "FAIL", segs.size(), (double)at / 1e6);
     return ok;
 }
 
@@ -3038,6 +3142,63 @@ static bool test_dsa_topk_ordered() {
     return ok;
 }
 
+// The filtered indexer path (bound from a sample, candidate lists) keeps exactly the keys of the dense path, also for rows that need
+// its fallback: a cache of equal keys (every score ties), scores that are mostly zero, a sample that misses every good key.
+static bool test_dsa_topk_filtered() {
+    if (!nc_grouped_mxfp4_tc_supported(0)) { std::printf("[SKIP] filtered DSA top-k: not an RDNA4 device\n"); return true; }
+    const int H = 4, D = 128, topk = 2048, T = 128;
+    std::mt19937 rng(2024);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    bool ok = true;
+    for (const int kv : {40000, 131072, 300000}) {
+        for (int kind = 0; kind < 5; ++kind) {
+            if (kind > 0 && kv == 300000) continue;
+            std::vector<uint16_t> q((size_t)T * H * D), w((size_t)T * H), k((size_t)kv * D);
+            for (auto& x : q) x = f32_to_bf16(nd(rng));
+            for (auto& x : w) x = f32_to_bf16(kind == 4 ? nd(rng) : std::fabs(nd(rng)));       // 4: head weights of both signs
+            std::vector<float> topic(D);
+            for (int j = 0; j < kv; ++j) {
+                if (j % 200 == 0) for (auto& x : topic) x = nd(rng);                            // runs of related keys
+                for (int d = 0; d < D; ++d) {
+                    float x = 0.7f * topic[(size_t)d] + 0.5f * nd(rng);
+                    if (kind == 1) x = (float)((d * 37) % 11) - 5.0f;                           // all keys equal
+                    if (kind == 2 && j % 50 != 3) x = 0.0f;                                     // few keys with a score at all
+                    if (kind == 3) x *= (j % 16 == 0) ? 0.01f : 1.0f;                           // the sampled keys score low
+                    k[(size_t)j * D + d] = f32_to_bf16(x);
+                }
+            }
+            auto up = [](const auto& v) { void* d; cudaMalloc(&d, v.size() * sizeof(v[0])); cudaMemcpy(d, v.data(), v.size() * sizeof(v[0]), cudaMemcpyHostToDevice); return d; };
+            void *dq = up(q), *dw = up(w), *dk = up(k), *ds, *dc, *dout;
+            cudaMalloc(&ds, (size_t)T * kv * 4); cudaMalloc(&dc, T * nc_dsa_topk_cand_bytes()); cudaMalloc(&dout, (size_t)T * topk * 4);
+            std::vector<int32_t> o[2];
+            double ms[2] = {1e30, 1e30};
+            for (int m = 0; m < 2; ++m) {
+                for (int rep = 0; rep < 3; ++rep) {
+                    cudaMemset(dout, 0x55, (size_t)T * topk * 4); cudaDeviceSynchronize();
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int i = 0; i < 4; ++i)
+                        nc_dsa_indexer_topk((const __nv_bfloat16*)dq, (const __nv_bfloat16*)dw, (const __nv_bfloat16*)dk, (float*)ds, (int32_t*)dout, kv - T, T, H, D,
+                                            topk, nullptr, nullptr, true, m == 0 ? 1 : 2, dc);
+                    cudaDeviceSynchronize();
+                    ms[m] = std::min(ms[m], std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 4);
+                }
+                o[m].resize((size_t)T * topk);
+                cudaMemcpy(o[m].data(), dout, o[m].size() * 4, cudaMemcpyDeviceToHost);
+            }
+            std::vector<uint32_t> n_list((size_t)T);
+            cudaMemcpy(n_list.data(), (const uint8_t*)dc + (size_t)T * (nc_dsa_topk_cand_bytes() - 8), T * 4, cudaMemcpyDeviceToHost);
+            uint32_t lo = ~0u, hi = 0; int redo = 0;
+            for (uint32_t n : n_list) { lo = std::min(lo, n); hi = std::max(hi, n); redo += n < (uint32_t)topk || n > 16384u; }
+            const bool same = o[0] == o[1];
+            ok = ok && same;
+            std::printf("[%s] filtered DSA top-k, %d keys, case %d: %s; lists of %u..%u, %d of %d rows redone; %.3f -> %.3f ms per %d queries\n", same ? "PASS" : "FAIL",
+                        kv, kind, same ? "same keys" : "DIFFERS", lo, hi, redo, T, ms[0], ms[1], T);
+            for (void* p : {dq, dw, dk, ds, dc, dout}) cudaFree(p);
+        }
+    }
+    return ok;
+}
+
 static bool test_dsa_indexer_tiled_speed() {
 #if !defined(STRATA_USE_HIP)
     return true;
@@ -3528,8 +3689,10 @@ int main(int argc, char** argv) {
     NC_RUN(test_grouped_gpu_vs_cpu_mxfp4);
     NC_RUN(test_gdp_recurrence_parity);
     NC_RUN(test_gdp_recurrence_wave_vs_block);
-    NC_RUN(test_gdp_prompt_bitwise);
+    NC_RUN(test_gdp_prompt);
     NC_RUN(test_bf16_p12);
+    NC_RUN(test_copy_table);
+    NC_RUN(test_wide_read2);
     NC_RUN(test_dsa_radix_topk_and_mqa);
     NC_RUN(test_fp8_block32_linear);
     NC_RUN(test_dense_mxfp8_exact);
@@ -3559,6 +3722,7 @@ int main(int argc, char** argv) {
     NC_RUN(test_dsa_indexer_wmma_vs_fp64);
     NC_RUN(test_dsa_radix_topk_block_size);
     NC_RUN(test_dsa_topk_ordered);
+    NC_RUN(test_dsa_topk_filtered);
     NC_RUN(test_dsa_indexer_tiled_speed);
     NC_RUN(test_dense_bf16_prefill_cache);
     NC_RUN(test_dsa_kv_quant_parity);

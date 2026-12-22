@@ -41,8 +41,11 @@ struct NcCopySegs {
     void add(const void* src, void* dst, size_t bytes) { seg[n++] = NcCopySeg{src, dst, (uint32_t)bytes}; }
 };
 void nc_copy_segments(const NcCopySegs& segs, cudaStream_t stream, unsigned int* flag = nullptr, unsigned int seq = 0);
-// The same for one larger piece (a prompt pass's task lists): src and dst 16-byte aligned, dst with room for bytes rounded up to 16.
+// The same for one larger piece (a prompt pass's lists): src and dst 16-byte aligned, both with room for bytes rounded up to 16.
 void nc_copy_mapped(const void* src, void* dst, size_t bytes, cudaStream_t stream);
+// Many device-to-device copies as one launch (16-byte aligned, sizes multiples of 16); any number, kMaxCopyTable per launch.
+constexpr int kMaxCopyTable = 128;
+void nc_copy_table(const std::vector<NcCopySeg>& segs, cudaStream_t stream);
 
 // --microbench-copies: prints the GPU-timeline cost of small copies, memsets, event records and mapped-memory kernels on
 // device `dev`, alone and next to expert-sized copies on another stream. Returns 0 on success.
@@ -64,6 +67,9 @@ void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
                           const __nv_bfloat16* norm_w, __nv_bfloat16* out,
                           int T, int H, int R, float eps, cudaStream_t stream,
                           bool prebaked = false, uint8_t* out_act_q8 = nullptr);
+// Two such reads of the same streams in one pass over them (safetensors parameters, no activation image)
+struct NcWideRead { const float* param; const __nv_bfloat16* norm; __nv_bfloat16* out; };
+void nc_wide_read2_rmsnorm(const float* streams, const NcWideRead& a, const NcWideRead& b, int T, int H, int R, float eps, cudaStream_t stream);
 
 void nc_wide_write(float* streams, const __nv_bfloat16* update,
                    const __nv_bfloat16* extra_update,
@@ -187,6 +193,9 @@ void nc_linear_f32(cublasHandle_t handle,
                    const uint8_t* A_act_img = nullptr, uint8_t* act_scratch = nullptr,
                    size_t scratch_elems = 0);
 
+// The exact BF16 values of a losslessly packed matrix (FP8_B32, BF16_P12) for prompt GEMMs
+bool nc_can_unpack_linear_bf16(const NcLinearWeight& W);
+void nc_unpack_linear_bf16(const NcLinearWeight& W, __nv_bfloat16* dst_bf16, cudaStream_t stream);
 bool nc_can_cache_linear_bf16(const NcLinearWeight& W);
 // Host: pack BF16 weights that are exactly e4m3 x scale per block of 32 (power-of-two scales) as FP8_B32 bytes + UE8M0
 // exponents with the same values; false when any block is not exactly representable (keep BF16 then).
@@ -227,11 +236,14 @@ void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __n
                             int T, cudaStream_t stream,
                             __nv_bfloat16* q_hist = nullptr, __nv_bfloat16* k_hist = nullptr, __nv_bfloat16* v_hist = nullptr);
 // The same for a prompt chunk (T >= 3), cut into segments that run at once; bit-identical.
+// Whether prompt chunks use nc_gdp_conv_prompt and nc_gdp_recurrence with scalars (RDNA4, NC_GDP_KERNEL not "block").
+bool nc_gdp_prompt_kernels(int dk, int dv, int n_hh);
 void nc_gdp_conv_prompt(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __nv_bfloat16* q_st, const __nv_bfloat16* q_w, int dq,
                         const __nv_bfloat16* k_in, __nv_bfloat16* k_out, __nv_bfloat16* k_st, const __nv_bfloat16* k_w, int dk,
                         const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* v_st, const __nv_bfloat16* v_w, int dv,
-                        int T, cudaStream_t stream);
+                        int T, int in_stride, cudaStream_t stream);   // in_stride: elements per token in q_in, k_in, v_in; 0: dq, dk, dv
 
+constexpr int kGdpScalars = 8;   // per token and head: decay, 3 betas, 3 key norms, query norm
 void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                        const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
                        const float* A_log, const float* dt_bias,
@@ -239,13 +251,15 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
                        int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
                        float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false,
                        int impl = -1,
-                       float* scalars = nullptr);   // prompt chunks: scratch of T * n_heads * 8 floats - the per-token scalars are then
-                                                    // computed first, for all tokens at once (same bits, ~5x faster on RDNA4)   // -1: NC_GDP_KERNEL (default wave), 0 block, 1 wave
+                       float* scalars = nullptr, int raw_stride = 0);
+// impl: -1 = NC_GDP_KERNEL (default wave), 0 block, 1 wave.  scalars: prompt chunks (nc_gdp_prompt_kernels), scratch of T * n_heads * kGdpScalars floats:
+// the recurrence then runs 8 tokens at a time (k_gdp_recurrence_block; rounding differs from the token-by-token kernels); raw_stride: with
+// scalars, the elements per token in decay_raw and beta_raw (0: n_heads, n_heads * n_hh).
 
 void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
                          const __nv_bfloat16* w, __nv_bfloat16* out,
                          int T, int n_heads, int head_v_dim, float eps, cudaStream_t stream,
-                         uint8_t* out_act_q8 = nullptr);
+                         uint8_t* out_act_q8 = nullptr, int z_stride = 0);   // z_stride: elements per token in z; 0: n_heads * head_v_dim
 
 // ---- DSA Lightning Indexer + Sparse/Full MQA Attention (NoPE, n_kv=1, d=256) ----
 enum class NcKvType : uint8_t {
@@ -292,7 +306,8 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
                          bool use_tc = false,
-                         int impl = -1,    // -1: NC_IDX_KERNEL (prompt chunks on RDNA4 WMMA unless "scalar"), 0 scalar, 1 WMMA
+                         int impl = -1,    // -1: NC_IDX_KERNEL (prompt chunks on RDNA4 WMMA unless "scalar"), 0 scalar, 1 WMMA,
+                                           // 2 WMMA with candidate lists instead of a full score row (the default over long caches)
                          void* cand = nullptr);   // per-row candidate scratch of nc_dsa_radix_topk_rows
 
 // Per-row top-k (row t keeps the topk best of its first pos_start + t + 1 scores).  With cand (T x nc_dsa_topk_cand_bytes) and threads 0,
