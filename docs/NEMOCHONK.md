@@ -121,8 +121,21 @@ build-up-hip\strata-nemochonk.exe --model <official-safetensors-dir> ^
 
 The launch flags are the measured daily configuration, including lossy
 `--kv q8`; see the [Windows R9700 report](benchmarks/2026-12-21-nemochonk-nano-r9700-windows.md)
-for evidence limits. Do not commit credentials, raw prompts, model outputs, or
+for evidence limits and [prefill round 2](benchmarks/2026-12-22-nemochonk-nano-r9700-prefill.md)
+for the current prompt and decode speeds. Do not commit credentials, raw prompts, model outputs, or
 weights. Review the official model license before redistribution.
+
+### How prompts run on RDNA4
+
+Prompts of 32 tokens and more take *prompt passes* (one GPU, safetensors, MXFP4 experts): up to `--prompt-super` chunks (default 3) of
+`--chunk` tokens go through a block before the next block starts, so an expert the VRAM cache lacks is copied over PCIe once for all of them.
+The result does not depend on the number of chunks or of cached experts: the same prompt gives the same bytes. Other setups (GGUF, two GPUs,
+a peer GPU, CUDA) read prompts chunk by chunk as before.
+
+Switches for comparisons and bug hunts, all optional: `--prompt-super 1`; environment variables `NC_MOE_KERNEL=old`, `NC_MQA_KERNEL=old`,
+`NC_TOPK_KERNEL=old`, `NC_IDX_KERNEL=scalar`, `NC_GDP_KERNEL=block` (the kernels before), `NC_DENSE_P12=0` (BF16 weights in 16 bits),
+`NC_STAGE_CACHE=0` (decode copies every missing expert anew). For byte-by-byte comparisons of decoded text pin the draft depth
+(`--mtp-adaptive 0`), because the adaptive one follows measured times.
 
 ## Quick Usage
 
