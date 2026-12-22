@@ -50,7 +50,7 @@ Prompts of one or two thousand tokens at depth stay bound by PCIe: nearly every 
 
 The rule of this work: nothing beyond floating-point rounding. What was checked:
 
-- **Prompt path against the float32 reference** (512 tokens of a README): KL 5.1e-4, top-1 509/512 (before: 4.8-5.3e-4, 510/512).
+- **Prompt path against the float32 reference** (512 tokens of a README): KL 5.1e-4, top-1 509/512 (build of 2026-12-20: 5.4e-4, 510/512).
 - **Decode path against the float32 reference**, one token at a time, three texts of 512 tokens:
 
 | text | KL old | KL new | new - old [95 %] | KL old vs new | top-1 old / new |

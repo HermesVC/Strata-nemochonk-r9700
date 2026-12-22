@@ -3,8 +3,8 @@
 > `feat/nemochonk-nano-95b` history (merge `baf8bbfc0`), not from the current `main`. It runs the **official weights as
 > released** (BF16 dense + MXFP4 experts, no requantization) on one 32 GB R9700 with 72 GB of RAM: prompts at ~5000 tok/s
 > (131K tokens in 26 s, 299K in 60 s), decode at ~89-112 tok/s in short chats and ~75 tok/s at ~500K. Quality is measured, not
-> eyeballed: logits vs a float32 reference (mean KL 5.1e-4, top-1 509/512), a 500K-token needle test (38/38), the chat prompt token-for-token equal to Mistral's own encoder
-> (mistral_common), and the 8-bit KV cache inside the engine's own noise band at 131K/299K.
+> eyeballed: logits vs a float32 reference (mean KL 5.1e-4 on the prompt path, 5.9e-4 on the decode path), a 500K-token needle
+> test (38/38), the chat prompt token-for-token equal to Mistral's own encoder (mistral_common), and the 8-bit KV cache inside the engine's own noise band at 131K/299K.
 >
 > - Results, configuration and evidence limits: [docs/benchmarks/2026-12-21-nemochonk-nano-r9700-windows.md](docs/benchmarks/2026-12-21-nemochonk-nano-r9700-windows.md);
 >   current speeds, what changed and what is still open: [docs/benchmarks/2026-12-22-nemochonk-nano-r9700-prefill.md](docs/benchmarks/2026-12-22-nemochonk-nano-r9700-prefill.md)
