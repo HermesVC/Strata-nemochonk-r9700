@@ -49,6 +49,7 @@ enum class NcQuantType : uint8_t {
     IQ2_S     = 21,  // 256 elems, 82 B
     IQ4_XS    = 22,  // 256 elems, 136 B
     IQ1_M     = 23,  // 256 elems, 56 B
+    BF16_P12  = 24,  // in memory only: BF16 values in 12 bits, lossless (nc_kernels.cuh, NcLinearWeight)
     Q4_0      = 24,  // 32 elems, 18 B
     Q4_1      = 25,  // 32 elems, 20 B
     Q5_0      = 26,  // 32 elems, 22 B

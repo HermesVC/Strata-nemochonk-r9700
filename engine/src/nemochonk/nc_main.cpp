@@ -146,6 +146,9 @@ void print_usage() {
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
         "  --ctx N                Max KV context length (default: 8192)\n"
         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
+        "  --prompt-super N       Chunks of a long prompt that go through a layer together, 1..16 (default 3): each expert the VRAM"
+        " cache lacks\n"
+        "                         is copied once for all of them (RDNA4 prompt passes; ~180 MB of VRAM per chunk more at 4096)\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
@@ -496,7 +499,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             std::vector<float> logits;
             int next_id = 0;
             const int delta = (int)ids.size() - reused;
-            const int step_chunk = std::max(1, opts.max_chunk);
+            const int step_chunk = eng.prompt_pass_tokens();
             bool prefill_err = false;
             bool stopped_prefill = false;
 
@@ -729,6 +732,7 @@ int main(int argc, char** argv) {
         else if (a == "--split") opts.split_block = std::atoi(nx().c_str());
         else if (a == "--ctx") opts.max_ctx = std::atoi(nx().c_str());
         else if (a == "--chunk") opts.max_chunk = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--prompt-super") opts.prompt_super = std::min(16, std::max(1, std::atoi(nx().c_str())));
         else if (a == "--vram-experts-gb") opts.vram_experts_cap_gib = std::atof(nx().c_str());
         else if (a == "--vram-reserve-gb") opts.vram_reserve_gib = std::atof(nx().c_str());
         else if (a == "--elastic") {

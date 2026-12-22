@@ -45,6 +45,8 @@ struct NcEngineOpts {
 #endif
     bool dense_fp8 = true;              // --dense-fp8 0|1: dense weights that are exactly e4m3 x 2^k per block of 32 (the
                                         // qscale'd checkpoint) stored as FP8_B32 - same values, ~half the bytes
+    int prompt_super = 3;               // --prompt-super N: chunks of a long prompt that go through a layer together (RDNA4 prompt passes:
+                                        // each staged expert is copied once for all of them; ~180 MB of VRAM per chunk more at 4096)
     int prefill_stage_slots = -1;       // --prefill-stage-slots N|auto: experts the staging area holds (one MoE layer at a
                                         // time); -1 auto = every expert a layer can miss (all but the fewest it keeps cached)
     bool load_mtp = false;              // load mtp_layers.0 + mtp_linear for speculative drafting
@@ -82,6 +84,7 @@ struct NcStats {
     uint64_t vram_expert_hits = 0;
     uint64_t peer_expert_hits = 0;
     uint64_t cpu_expert_misses = 0;
+    uint64_t stage_cache_hits = 0;       // token-expert pairs of decode windows served by an expert still in the staging area (no copy)
     uint64_t staged_expert_lookups = 0;  // token-expert pairs copied to the GPU over PCIe since the last reset_stats (the
                                          // --serve DONE line: decode windows; reset_stats after the prompt drops its staging)
     uint64_t lru_promotions = 0;
@@ -96,7 +99,7 @@ struct NcStats {
     uint64_t elastic_returns = 0;
 
     void reset() {
-        total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = staged_expert_lookups = lru_promotions = promo_waits = 0;
+        total_expert_lookups = vram_expert_hits = peer_expert_hits = cpu_expert_misses = stage_cache_hits = staged_expert_lookups = lru_promotions = promo_waits = 0;
         mtp_drafted = mtp_accepted = mtp_steps = 0;
         lookup_drafted = lookup_accepted = lookup_steps = 0;
         elastic_borrows = elastic_returns = 0;
@@ -332,6 +335,8 @@ public:
     void print_profile(std::FILE* f) const;   // the --profile report (nothing when the profiler is off)
     // The final normed hidden state (dim floats) of row `row` of the last forward, for parity checks (--decode-taps).
     bool read_final_hidden(int row, std::vector<float>& out, std::string& err);
+    // Tokens forward_tokens takes in one prompt pass; feeding a long prompt in smaller pieces copies the experts more often.
+    int prompt_pass_tokens() const;
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
 

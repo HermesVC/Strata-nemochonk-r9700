@@ -302,6 +302,156 @@ static bool test_gdp_recurrence_wave_vs_block() {
     return ok;
 }
 
+// The prompt-chunk GDP kernels give the bits of the kernels they replace: the convolution cut into segments (output and carried
+// state), the recurrence with its scalars computed ahead (output and state).
+static bool test_gdp_prompt_bitwise() {
+    const int H = 24, dk = 128, dv = 64, hh = 3, DQ = H * dk, DK = H * hh * dk, DV = H * hh * dv;
+    std::mt19937 rng(777);
+    std::normal_distribution<float> nd(0.0f, 0.6f);
+    bool ok = true;
+    for (int T : {33, 64, 1000, 4096}) {
+        auto up = [&](size_t n) {
+            std::vector<uint16_t> v(n);
+            for (auto& x : v) x = f32_to_bf16(nd(rng));
+            __nv_bfloat16* d; cudaMalloc(&d, n * 2); cudaMemcpy(d, v.data(), n * 2, cudaMemcpyHostToDevice);
+            return d;
+        };
+        auto down = [](const void* d, size_t bytes) {
+            std::vector<uint8_t> h(bytes); cudaMemcpy(h.data(), d, bytes, cudaMemcpyDeviceToHost); return h;
+        };
+        __nv_bfloat16 *q = up((size_t)T * DQ), *k = up((size_t)T * DK), *v = up((size_t)T * DV);
+        __nv_bfloat16 *wq = up((size_t)DQ * 4), *wk = up((size_t)DK * 4), *wv = up((size_t)DV * 4);
+        __nv_bfloat16 *dec = up((size_t)T * H), *bet = up((size_t)T * H * hh);
+        const int C = DQ + DK + DV;
+        __nv_bfloat16* st0 = up((size_t)C * 3);
+        std::vector<uint8_t> out[2], state[2], rout[2], rstate[2];
+        double ms[4] = {};
+        auto timed = [&](double& best, auto&& fn, auto&& reset) {
+            for (int rep = 0; rep < 3; ++rep) {
+                reset(); cudaDeviceSynchronize();
+                const auto t0 = std::chrono::steady_clock::now();
+                fn(); cudaDeviceSynchronize();
+                const double m = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                best = rep == 0 ? m : std::min(best, m);
+            }
+        };
+        __nv_bfloat16 *o, *st, *ro; float *ssm, *ssm0, *A, *dt, *sc;
+        cudaMalloc(&o, (size_t)T * C * 2); cudaMalloc(&st, (size_t)C * 3 * 2); cudaMalloc(&ro, (size_t)T * H * dv * 2);
+        cudaMalloc(&ssm, (size_t)H * dv * dk * 4); cudaMalloc(&ssm0, (size_t)H * dv * dk * 4);
+        cudaMalloc(&A, H * 4); cudaMalloc(&dt, H * 4); cudaMalloc(&sc, (size_t)T * H * 8 * 4);
+        std::vector<float> hA(H), hdt(H), hs((size_t)H * dv * dk);
+        for (int h = 0; h < H; ++h) { hA[h] = -0.5f + 0.1f * h; hdt[h] = -1.0f + 0.05f * h; }
+        for (auto& x : hs) x = 0.2f * nd(rng);
+        cudaMemcpy(A, hA.data(), H * 4, cudaMemcpyHostToDevice); cudaMemcpy(dt, hdt.data(), H * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(ssm0, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice);
+        __nv_bfloat16 *oq = o, *ok_ = o + (size_t)T * DQ, *ov = ok_ + (size_t)T * DK;
+        __nv_bfloat16 *sq = st, *sk = st + (size_t)DQ * 3, *sv = sk + (size_t)DK * 3;
+        for (int impl = 0; impl < 2; ++impl) {
+            timed(ms[impl], [&] {
+                if (impl == 0) nc_gdp_conv1d_silu_qkv(q, oq, sq, wq, DQ, k, ok_, sk, wk, DK, v, ov, sv, wv, DV, T, nullptr);
+                else           nc_gdp_conv_prompt(q, oq, sq, wq, DQ, k, ok_, sk, wk, DK, v, ov, sv, wv, DV, T, nullptr);
+            }, [&] { cudaMemcpy(st, st0, (size_t)C * 3 * 2, cudaMemcpyDeviceToDevice); cudaMemset(o, 0xFF, (size_t)T * C * 2); });
+            out[impl] = down(o, (size_t)T * C * 2); state[impl] = down(st, (size_t)C * 3 * 2);
+        }
+        for (int outer = 0; outer < 2; ++outer) {
+            for (int impl = 0; impl < 2; ++impl) {
+                timed(ms[2 + impl], [&] {
+                    nc_gdp_recurrence(oq, ok_, ov, dec, bet, A, dt, ssm, ro, T, H, dk, dv, hh, -1e30f, nullptr, nullptr, false, outer == 1, 1,
+                                      impl ? sc : nullptr);
+                }, [&] { cudaMemcpy(ssm, ssm0, hs.size() * 4, cudaMemcpyDeviceToDevice); cudaMemset(ro, 0xFF, (size_t)T * H * dv * 2); });
+                rout[impl] = down(ro, (size_t)T * H * dv * 2); rstate[impl] = down(ssm, hs.size() * 4);
+            }
+            const bool pass = out[0] == out[1] && state[0] == state[1] && rout[0] == rout[1] && rstate[0] == rstate[1];
+            ok = ok && pass;
+            std::printf("[%s] GDP prompt kernels, T=%d %s: conv %s, state %s; recurrence %s, state %s; conv %.3f -> %.3f ms, recurrence %.3f -> %.3f ms\n",
+                        pass ? "PASS" : "FAIL", T, outer ? "hh_outer" : "hh_inner", out[0] == out[1] ? "equal" : "DIFFERS",
+                        state[0] == state[1] ? "equal" : "DIFFERS", rout[0] == rout[1] ? "equal" : "DIFFERS",
+                        rstate[0] == rstate[1] ? "equal" : "DIFFERS", ms[0], ms[1], ms[2], ms[3]);
+        }
+        for (void* p : {(void*)q, (void*)k, (void*)v, (void*)wq, (void*)wk, (void*)wv, (void*)dec, (void*)bet, (void*)st0, (void*)o, (void*)st, (void*)ro,
+                        (void*)ssm, (void*)ssm0, (void*)A, (void*)dt, (void*)sc}) cudaFree(p);
+    }
+    return ok;
+}
+
+// BF16 in 12 bits (nc_pack_bf16_p12): every bit comes back (unpack), rows without listed weights give the bits of k_bf16_gemv, the
+// others agree within fp32 rounding; an Inf is refused.
+static bool test_bf16_p12() {
+    if (!nc_bf16_p12_supported()) { std::printf("[SKIP] BF16 in 12 bits: not on this device\n"); return true; }
+    const int N = 257, K = 3072, M = 40;
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<uint16_t> w((size_t)N * K), a((size_t)M * K);
+    for (int r = 0; r < N; ++r)
+        for (int c = 0; c < K; ++c) {
+            float v = 0.02f * nd(rng);
+            if (std::fabs(v) < 1e-5f) v = 1e-5f;                              // rows of kind 0: in range throughout
+            const int kind = r % 8;
+            if (kind == 1 && c % 97 == 0) v = 0.0f;
+            if (kind == 2 && c == 3071) v = 900.0f;                           // one large weight pushes the whole row out of range
+            if (kind == 3) v = 0.0f;
+            if (kind == 4 && c % 301 == 5) v = std::ldexp(v, -40);
+            uint16_t b = f32_to_bf16(v);
+            if (kind == 5 && c % 500 == 7) b = (uint16_t)(0x8000u | (c & 0x7F));   // -0 and subnormals
+            if (kind == 6 && c == 0) b = 0x7F7F;                              // the largest finite value
+            if (kind == 7) b = (uint16_t)((rng() & 0x807Fu) | ((100u + (rng() & 15u)) << 7));   // every distance and mantissa
+            w[(size_t)r * K + c] = b;
+        }
+    for (auto& x : a) x = f32_to_bf16(nd(rng));
+    NcP12Host p;
+    // kinds 2, 3 and 6 list nearly every weight of their rows; the whole matrix must still pack
+    std::vector<uint16_t> few;
+    for (int r = 0; r < N; ++r) if (r % 8 != 2 && r % 8 != 3 && r % 8 != 6) few.insert(few.end(), w.begin() + (std::ptrdiff_t)r * K, w.begin() + (std::ptrdiff_t)(r + 1) * K);
+    const bool wide_refused = !nc_pack_bf16_p12(w.data(), N, K, p);
+    for (int r : {2, 3, 6}) few.insert(few.end(), w.begin() + (std::ptrdiff_t)r * K, w.begin() + (std::ptrdiff_t)(r + 1) * K);
+    const int n = (int)(few.size() / K);
+    const bool packed = nc_pack_bf16_p12(few.data(), n, K, p);
+    std::vector<uint16_t> inf = few; inf[12345] = 0x7F80;
+    NcP12Host q;
+    const bool inf_refused = !nc_pack_bf16_p12(inf.data(), n, K, q);
+    bool ok = packed && inf_refused && wide_refused;
+    auto up = [](const auto& v) { void* d = nullptr; cudaMalloc(&d, v.size() * sizeof(v[0])); cudaMemcpy(d, v.data(), v.size() * sizeof(v[0]), cudaMemcpyHostToDevice); return d; };
+    if (packed) {
+        NcLinearWeight B, P;
+        B.N = P.N = n; B.K = P.K = K;
+        B.bf16 = (__nv_bfloat16*)up(few);
+        P.qtype = NcQuantType::BF16_P12;
+        P.raw = (uint8_t*)up(p.sm); P.p12_dist = (uint8_t*)up(p.dist); P.p12_top = (uint8_t*)up(p.top);
+        P.p12_row = (uint32_t*)up(p.row); P.p12_fix = (uint32_t*)up(p.fix);
+        __nv_bfloat16* da = (__nv_bfloat16*)up(a);
+        float *o0, *o1; __nv_bfloat16* back;
+        cudaMalloc(&o0, (size_t)M * n * 4); cudaMalloc(&o1, (size_t)M * n * 4); cudaMalloc(&back, few.size() * 2);
+        cublasHandle_t h; cublasCreate(&h);
+        int bit_rows = 0, bad_bits = 0; double worst = 0.0;
+        std::vector<float> r0((size_t)M * n), r1((size_t)M * n);
+        for (int m : {1, 2, 3, 4, 6, M}) {
+            nc_linear_f32(h, da, B, o0, m, nullptr, nullptr);
+            nc_linear_f32(h, da, P, o1, m, back, nullptr, nullptr, nullptr, few.size());
+            cudaMemcpy(r0.data(), o0, (size_t)m * n * 4, cudaMemcpyDeviceToHost); cudaMemcpy(r1.data(), o1, (size_t)m * n * 4, cudaMemcpyDeviceToHost);
+            for (int i = 0; i < m; ++i)
+                for (int r = 0; r < n; ++r) {
+                    const float x = r0[(size_t)i * n + r], y = r1[(size_t)i * n + r];
+                    if (m == M || p.row[r] == p.row[r + 1]) { ++bit_rows; bad_bits += std::memcmp(&x, &y, 4) != 0; }
+                    else {
+                        double mass = 1e-30;
+                        for (int c = 0; c < K; ++c) mass += std::fabs((double)bf16_to_f32(few[(size_t)r * K + c]) * (double)bf16_to_f32(a[(size_t)i * K + c]));
+                        worst = std::max(worst, std::fabs((double)x - (double)y) / mass);
+                    }
+                }
+        }
+        std::vector<uint16_t> got(few.size());
+        cudaMemcpy(got.data(), back, got.size() * 2, cudaMemcpyDeviceToHost);
+        const bool same = got == few;
+        ok = ok && same && bad_bits == 0 && bit_rows > 0 && worst < 1e-6;
+        std::printf("  unpacked %s, %d of %d outputs differ in rows without listed weights, others within %.2g of the summed products; %zu listed\n",
+                    same ? "equal" : "DIFFERS", bad_bits, bit_rows, worst, p.fix.size());
+        cublasDestroy(h);
+        for (void* d : {(void*)B.bf16, (void*)P.raw, (void*)P.p12_dist, (void*)P.p12_top, (void*)P.p12_row, (void*)P.p12_fix, (void*)da, (void*)o0, (void*)o1, (void*)back}) cudaFree(d);
+    }
+    std::printf("[%s] BF16 in 12 bits: packed %d, Inf refused %d, poor fit refused %d\n", ok ? "PASS" : "FAIL", packed, inf_refused, wide_refused);
+    return ok;
+}
+
 static bool test_dsa_radix_topk_and_mqa() {
     // Test DSA indexer top-K selection when seq_len (2500) > topk (2048)
     const int seq_len = 2500, topk = 2048, idx_h = 4, idx_d = 128;
@@ -2156,6 +2306,107 @@ static bool test_mxfp4_tc_grouped_parity() {
     return cos_sim > 0.999;
 }
 
+// The tiled prompt kernels (nc_mxfp4_experts_tiled) against the grouped WMMA kernels: groups of every size 1..64 and several per
+// expert; the intermediate must be bit-identical, the token sums equal up to fp32 rounding, two runs and any cut into passes
+// byte-equal.
+static bool test_moe_tiled_vs_grouped() {
+    const int T = 512, L = 768, I = 4096, E = 48;
+    if (!nc_moe_tiled_supported(L, I)) {
+        std::printf("[PASS/CHECK] tiled MoE kernels: not on this device\n");
+        return true;
+    }
+    std::mt19937 rng(20261222);
+    const size_t w1b = (size_t)I * L / 2, s1b = (size_t)I * L / 32, eb = 2 * (w1b + s1b);
+    std::vector<uint8_t> h_exp(eb * E);
+    for (auto& b : h_exp) b = (uint8_t)(rng() & 0xFF);
+    for (int e = 0; e < E; ++e)
+        for (size_t i = 0; i < s1b; ++i) {   // scales over the checkpoint's range (2^-66 .. 2^-1) in some experts, a usual range in the rest
+            const int lo = (e % 8 == 0) ? 61 : 116, n = (e % 8 == 0) ? 66 : 8;
+            h_exp[eb * e + w1b + i] = (uint8_t)(lo + rng() % n);
+            h_exp[eb * e + 2 * w1b + s1b + i] = (uint8_t)(lo + rng() % n);
+        }
+    std::vector<uint16_t> h_lat((size_t)T * L);
+    std::normal_distribution<float> nd(0.0f, 2.0f);
+    for (auto& v : h_lat) v = f32_to_bf16(nd(rng));
+    uint8_t* d_exp; __nv_bfloat16 *d_lat, *d_inter, *d_inter_t, *d_lat_t; float *d_ref, *d_sum, *d_wt; int32_t* d_tok; GpuExpertGroup* d_grp;
+    long long* d_fix;
+    std::vector<GpuExpertGroup> groups;
+    std::vector<int32_t> tok; std::vector<float> wt;
+    for (int e = 0; e < E; ++e) {
+        int left = (e < 40) ? 1 + (e * 64) / 39 : 65 + (int)(rng() % 120);   // counts 1..64, then experts with 2-3 groups
+        while (left > 0) {
+            const int c = std::min(left, 64);
+            GpuExpertGroup g{};
+            g.w1_packed = reinterpret_cast<const uint8_t*>((size_t)e);   // the expert's index until d_exp exists
+            g.tok_offset = (int)tok.size(); g.count = c;
+            for (int j = 0; j < c; ++j) { tok.push_back((int32_t)(rng() % T)); wt.push_back(0.02f + 0.3f * (float)(rng() % 1000) / 1000.0f); }
+            while (tok.size() & 15) { tok.push_back(0); wt.push_back(0.0f); }
+            groups.push_back(g); left -= c;
+        }
+    }
+    const size_t NT = tok.size();
+    cudaMalloc(&d_exp, h_exp.size()); cudaMalloc(&d_lat, h_lat.size() * 2);
+    cudaMalloc(&d_inter, NT * I * 2); cudaMalloc(&d_inter_t, NT * I * 2); cudaMalloc(&d_lat_t, NT * L * 2);
+    cudaMalloc(&d_ref, (size_t)T * L * 4); cudaMalloc(&d_sum, (size_t)T * L * 4); cudaMalloc(&d_fix, (size_t)T * L * 8);
+    cudaMalloc(&d_tok, NT * 4); cudaMalloc(&d_wt, NT * 4); cudaMalloc(&d_grp, groups.size() * sizeof(GpuExpertGroup));
+    for (auto& g : groups) {
+        const uint8_t* b = d_exp + eb * reinterpret_cast<size_t>(g.w1_packed);
+        g.w1_packed = b; g.w1_scale = b + w1b; g.w2_packed = b + w1b + s1b; g.w2_scale = b + 2 * w1b + s1b;
+    }
+    cudaMemcpy(d_exp, h_exp.data(), h_exp.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_lat, h_lat.data(), h_lat.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_tok, tok.data(), NT * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_wt, wt.data(), NT * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(d_grp, groups.data(), groups.size() * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+    cudaMemset(d_ref, 0, (size_t)T * L * 4);
+    cudaMemset(d_inter, 0, NT * I * 2);
+    nc_mxfp4_experts_gpu_grouped(d_lat, d_grp, (int)groups.size(), d_tok, d_wt, d_inter, d_ref, L, I, 16.0f, nullptr, true);
+    auto run = [&](int scratch_tasks, std::vector<float>& out) {
+        cudaMemset(d_fix, 0, (size_t)T * L * 8);
+        const int passes = nc_mxfp4_experts_tiled(d_lat, d_grp, groups.data(), (int)groups.size(), d_tok, d_wt, d_lat_t, d_inter_t, scratch_tasks,
+                                                  d_fix, L, I, 16.0f, nullptr);
+        nc_moe_accum_to_f32(d_fix, d_sum, (int64_t)T * L, nullptr);
+        cudaDeviceSynchronize();
+        out.resize((size_t)T * L);
+        cudaMemcpy(out.data(), d_sum, out.size() * 4, cudaMemcpyDeviceToHost);
+        return passes;
+    };
+    std::vector<float> a, b, c, ref((size_t)T * L);
+    const int p1 = run((int)NT, a);
+    std::vector<uint16_t> hi(NT * I), hit(NT * I);
+    cudaMemcpy(hi.data(), d_inter, hi.size() * 2, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hit.data(), d_inter_t, hit.size() * 2, cudaMemcpyDeviceToHost);
+    run((int)NT, b);
+    const int p2 = run(160, c);
+    cudaMemcpy(ref.data(), d_ref, ref.size() * 4, cudaMemcpyDeviceToHost);
+    size_t inter_bad = 0, inter_nz = 0;
+    for (const auto& g : groups)
+        for (int r = 0; r < g.count; ++r)
+            for (int x = 0; x < I; ++x) {
+                const size_t t = (size_t)(g.tok_offset + (r & ~15)) * I + (size_t)(x >> 4) * 256 + (size_t)(r & 15) * 16 + (x & 15);
+                const uint16_t want = hi[(size_t)(g.tok_offset + r) * I + x];
+                inter_bad += hit[t] != want; inter_nz += want != 0;
+            }
+    double e2 = 0, s2 = 0, mx = 0;
+    for (size_t i = 0; i < ref.size(); ++i) { const double d = (double)a[i] - ref[i]; e2 += d * d; s2 += (double)ref[i] * ref[i]; mx = std::max(mx, std::fabs(d)); }
+    const double rel = std::sqrt(e2 / s2);
+    const bool same = std::memcmp(a.data(), b.data(), a.size() * 4) == 0, same_cut = std::memcmp(a.data(), c.data(), a.size() * 4) == 0;
+    uint32_t* d_cnt; uint32_t cnt[2] = {1, 1};
+    cudaMalloc(&d_cnt, 8); cudaMemset(d_cnt, 0, 8);
+    nc_moe_activation_check(d_cnt, 16.0f, nullptr);
+    cudaDeviceSynchronize();
+    cudaMemcpy(cnt, d_cnt, 8, cudaMemcpyDeviceToHost);
+    const uint8_t s_ok[3] = {2, 100, 127}, s_lo[3] = {2, 1, 127}, s_hi[3] = {128, 100, 3};
+    const bool scales = nc_moe_scales_ok(s_ok, 3) && !nc_moe_scales_ok(s_lo, 3) && !nc_moe_scales_ok(s_hi, 3);
+    const bool ok = inter_bad == 0 && inter_nz > NT && rel < 3e-7 && same && same_cut && p1 == 1 && p2 > 3 && cnt[0] == 0 && cnt[1] > 0 && scales;
+    std::printf("[%s] tiled MoE kernels: %zu groups, intermediate values differing %zu (nonzero %zu), sums rel rms %.2e max %.2e, rerun %s, "
+                "%d passes %s, activation: %u of all positive floats differ, %u exact\n", ok ? "PASS" : "FAIL", groups.size(), inter_bad, inter_nz,
+                rel, mx, same ? "equal" : "DIFFERS", p2, same_cut ? "equal" : "DIFFER", cnt[0], cnt[1]);
+    for (void* p : {(void*)d_exp, (void*)d_lat, (void*)d_inter, (void*)d_inter_t, (void*)d_lat_t, (void*)d_ref, (void*)d_sum, (void*)d_fix,
+                    (void*)d_tok, (void*)d_wt, (void*)d_grp, (void*)d_cnt}) cudaFree(p);
+    return ok;
+}
+
 static bool test_mmproj_gguf() {
     NcMmprojEncoder enc;
     std::vector<uint16_t> out;
@@ -2719,6 +2970,74 @@ static bool test_dsa_radix_topk_block_size() {
 // HIP: time of the per-query, tiled and WMMA scorers, each followed by the same top-k, and of the tiled and WMMA scorers
 // alone, over growing contexts; T = 32 is the engine's prompt sub-tile (GpuCtx::IDX_TILE), T = 256 for comparison.
 // Informational: prints the times, never fails.
+// The ordered top-k (nc_dsa_radix_topk_rows with a candidate scratch) against a host sort: the topk largest scores, ties by the lower
+// key, ascending keys - on spread scores, heavy ties, mostly-zero rows, a list overflow and short rows; plus its time against the old kernel.
+static bool test_dsa_topk_ordered() {
+    const int topk = 2048, T = 32;
+    void* d_cand = nullptr;
+    cudaMalloc(&d_cand, T * nc_dsa_topk_cand_bytes());
+    std::mt19937 rng(97);
+    bool ok = true;
+    double old_ms = 0, new_ms = 0;
+    int cases = 0;
+    for (const int kv : {1500, 2048 + 7, 5000, 40000, 131072, 400000}) {
+        for (int kind = 0; kind < 5; ++kind) {
+            const int pos = kv - T, stride = kv;
+            std::vector<float> h((size_t)T * stride);
+            std::normal_distribution<float> nd(0.0f, 1.0f);
+            for (auto& v : h) {
+                const float x = nd(rng);
+                switch (kind) {
+                    case 0: v = std::exp(x); break;                                             // spread
+                    case 1: v = std::floor(std::fabs(x) * 8.0f) * 0.25f; break;                 // few distinct values
+                    case 2: v = (rng() % 1000 < 3) ? std::fabs(x) : 0.0f; break;                // fewer positive scores than topk
+                    case 3: v = 1.0f + 1e-4f * x; break;                                        // all in one 11-bit bin: no list
+                    default: v = x; break;                                                      // both signs
+                }
+            }
+            float* d_s; int32_t* d_o;
+            cudaMalloc(&d_s, h.size() * 4); cudaMalloc(&d_o, (size_t)T * topk * 4);
+            cudaMemcpy(d_s, h.data(), h.size() * 4, cudaMemcpyHostToDevice);
+            nc_dsa_radix_topk_rows(d_s, stride, d_o, pos, T, topk, 0, nullptr, d_cand);
+            cudaDeviceSynchronize();
+            std::vector<int32_t> o((size_t)T * topk);
+            cudaMemcpy(o.data(), d_o, o.size() * 4, cudaMemcpyDeviceToHost);
+            int bad_rows = 0;
+            for (int t = 0; t < T; t += (kv > 100000 ? 7 : 1)) {
+                const int n = pos + t + 1;
+                std::vector<int32_t> want;
+                if (n <= topk) { for (int i = 0; i < topk; ++i) want.push_back(i < n ? i : -1); }
+                else {
+                    std::vector<int32_t> id(n);
+                    for (int i = 0; i < n; ++i) id[i] = i;
+                    const float* r = h.data() + (size_t)t * stride;
+                    std::nth_element(id.begin(), id.begin() + topk, id.end(), [&](int a, int b) { return r[a] != r[b] ? r[a] > r[b] : a < b; });
+                    want.assign(id.begin(), id.begin() + topk);
+                    std::sort(want.begin(), want.end());
+                }
+                bad_rows += std::memcmp(want.data(), o.data() + (size_t)t * topk, topk * 4) != 0;
+            }
+            if (kind == 0 && kv == 131072) {
+                cudaEvent_t e0, e1, e2; cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2);
+                cudaEventRecord(e0);
+                for (int i = 0; i < 10; ++i) nc_dsa_radix_topk_rows(d_s, stride, d_o, pos, T, topk, 1024, nullptr);
+                cudaEventRecord(e1);
+                for (int i = 0; i < 10; ++i) nc_dsa_radix_topk_rows(d_s, stride, d_o, pos, T, topk, 0, nullptr, d_cand);
+                cudaEventRecord(e2); cudaEventSynchronize(e2);
+                float a = 0, b = 0; cudaEventElapsedTime(&a, e0, e1); cudaEventElapsedTime(&b, e1, e2);
+                old_ms = a / 10; new_ms = b / 10;
+                cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
+            }
+            if (bad_rows) std::printf("  ordered top-k: kv %d kind %d: %d rows differ from the host sort\n", kv, kind, bad_rows);
+            ok = ok && bad_rows == 0; ++cases;
+            cudaFree(d_s); cudaFree(d_o);
+        }
+    }
+    cudaFree(d_cand);
+    std::printf("[%s] ordered DSA top-k: %d cases vs a host sort; 32 rows of 131K keys: old %.3f ms, ordered %.3f ms\n", ok ? "PASS" : "FAIL", cases, old_ms, new_ms);
+    return ok;
+}
+
 static bool test_dsa_indexer_tiled_speed() {
 #if !defined(STRATA_USE_HIP)
     return true;
@@ -3209,6 +3528,8 @@ int main(int argc, char** argv) {
     NC_RUN(test_grouped_gpu_vs_cpu_mxfp4);
     NC_RUN(test_gdp_recurrence_parity);
     NC_RUN(test_gdp_recurrence_wave_vs_block);
+    NC_RUN(test_gdp_prompt_bitwise);
+    NC_RUN(test_bf16_p12);
     NC_RUN(test_dsa_radix_topk_and_mqa);
     NC_RUN(test_fp8_block32_linear);
     NC_RUN(test_dense_mxfp8_exact);
@@ -3231,11 +3552,13 @@ int main(int argc, char** argv) {
     NC_RUN(test_pcie_streams_bw);
     NC_RUN(test_spec_dist_gpu_cands);
     NC_RUN(test_mxfp4_tc_grouped_parity);
+    NC_RUN(test_moe_tiled_vs_grouped);
     NC_RUN(test_mmproj_gguf);
     NC_RUN(test_dsa_indexer_tc_parity);
     NC_RUN(test_dsa_indexer_tiled_bitwise);
     NC_RUN(test_dsa_indexer_wmma_vs_fp64);
     NC_RUN(test_dsa_radix_topk_block_size);
+    NC_RUN(test_dsa_topk_ordered);
     NC_RUN(test_dsa_indexer_tiled_speed);
     NC_RUN(test_dense_bf16_prefill_cache);
     NC_RUN(test_dsa_kv_quant_parity);

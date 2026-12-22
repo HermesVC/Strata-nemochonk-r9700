@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace strata::nemochonk {
 
@@ -40,6 +41,8 @@ struct NcCopySegs {
     void add(const void* src, void* dst, size_t bytes) { seg[n++] = NcCopySeg{src, dst, (uint32_t)bytes}; }
 };
 void nc_copy_segments(const NcCopySegs& segs, cudaStream_t stream, unsigned int* flag = nullptr, unsigned int seq = 0);
+// The same for one larger piece (a prompt pass's task lists): src and dst 16-byte aligned, dst with room for bytes rounded up to 16.
+void nc_copy_mapped(const void* src, void* dst, size_t bytes, cudaStream_t stream);
 
 // --microbench-copies: prints the GPU-timeline cost of small copies, memsets, event records and mapped-memory kernels on
 // device `dev`, alone and next to expert-sized copies on another stream. Returns 0 on success.
@@ -148,7 +151,26 @@ struct NcLinearWeight {
     int            N      = 0;
     int            K      = 0;
     bool           is_fp8 = false;        // kept in sync with qtype == FP8_B32 for unit tests
+    // qtype == BF16_P12: the BF16 values themselves in 12 bits (nc_pack_bf16_p12). A weight is a byte (sign, 7 mantissa bits; raw,
+    // [N, K]) and a 4-bit distance of its exponent below its row's largest (p12_dist, [N, K/2], low nibble first; p12_top [N]).  The few
+    // weights further below, zeros among them, are stored as the row's smallest value 2^(top - 15 - 127), and p12_fix lists them, per
+    // row p12_row[r] .. p12_row[r + 1]: column | BF16 bits << 16.
+    const uint8_t*  p12_dist = nullptr;
+    const uint8_t*  p12_top = nullptr;
+    const uint32_t* p12_row = nullptr;
+    const uint32_t* p12_fix = nullptr;
 };
+
+// Host copy of a packed matrix; the engine uploads the five parts.
+struct NcP12Host {
+    std::vector<uint8_t> sm, dist, top;
+    std::vector<uint32_t> row, fix;
+    size_t bytes() const { return sm.size() + dist.size() + top.size() + (row.size() + fix.size()) * sizeof(uint32_t); }
+};
+// Packs [N, K] BF16 (K a multiple of 16, up to 65536) and decodes it again to compare every bit. False: the matrix has an Inf / NaN, or
+// so many listed weights that packing saves less than an eighth; it then stays BF16.
+bool nc_pack_bf16_p12(const uint16_t* w_bf16, int N, int K, NcP12Host& out);
+bool nc_bf16_p12_supported();   // measured on RDNA4 only; NC_DENSE_P12=0 turns it off
 
 // Dispatch ANY NcLinearWeight type (optional pre-quantized Q8_1 activation image A_act_img + scratch act_scratch)
 void nc_linear(cublasHandle_t handle,
@@ -204,6 +226,11 @@ void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __n
                             const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* v_st, const __nv_bfloat16* v_w, int dv,
                             int T, cudaStream_t stream,
                             __nv_bfloat16* q_hist = nullptr, __nv_bfloat16* k_hist = nullptr, __nv_bfloat16* v_hist = nullptr);
+// The same for a prompt chunk (T >= 3), cut into segments that run at once; bit-identical.
+void nc_gdp_conv_prompt(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __nv_bfloat16* q_st, const __nv_bfloat16* q_w, int dq,
+                        const __nv_bfloat16* k_in, __nv_bfloat16* k_out, __nv_bfloat16* k_st, const __nv_bfloat16* k_w, int dk,
+                        const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* v_st, const __nv_bfloat16* v_w, int dv,
+                        int T, cudaStream_t stream);
 
 void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                        const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
@@ -211,7 +238,9 @@ void nc_gdp_recurrence(const __nv_bfloat16* q, const __nv_bfloat16* k, const __n
                        float* ssm_state, __nv_bfloat16* out,
                        int T, int n_heads, int dk, int dv, int n_hh, float decay_lower_bound, cudaStream_t stream,
                        float* ssm_hist = nullptr, bool neg_exp_a_prebaked = false, bool hh_outer = false,
-                       int impl = -1);   // -1: NC_GDP_KERNEL (default wave), 0 block, 1 wave
+                       int impl = -1,
+                       float* scalars = nullptr);   // prompt chunks: scratch of T * n_heads * 8 floats - the per-token scalars are then
+                                                    // computed first, for all tokens at once (same bits, ~5x faster on RDNA4)   // -1: NC_GDP_KERNEL (default wave), 0 block, 1 wave
 
 void nc_gdp_o_norm_gated(const __nv_bfloat16* x, const __nv_bfloat16* z,
                          const __nv_bfloat16* w, __nv_bfloat16* out,
@@ -263,12 +292,15 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
                          bool use_tc = false,
-                         int impl = -1);   // -1: NC_IDX_KERNEL (prompt chunks on RDNA4 WMMA unless "scalar"), 0 scalar, 1 WMMA
+                         int impl = -1,    // -1: NC_IDX_KERNEL (prompt chunks on RDNA4 WMMA unless "scalar"), 0 scalar, 1 WMMA
+                         void* cand = nullptr);   // per-row candidate scratch of nc_dsa_radix_topk_rows
 
-// Per-row radix top-k (row t keeps the topk best of its first pos_start + t + 1 scores); threads 0 = by score_stride
-// (1024 threads above 16K keys, else 256).
+// Per-row top-k (row t keeps the topk best of its first pos_start + t + 1 scores).  With cand (T x nc_dsa_topk_cand_bytes) and threads 0,
+// on RDNA4 (NC_TOPK_KERNEL=old: never): one reproducible answer, ties by the lower key, keys ascending.  Otherwise the radix kernel,
+// whose order (and choice among ties at the threshold) follows its atomics; threads 0 = by score_stride (1024 above 16K keys, else 256).
+size_t nc_dsa_topk_cand_bytes();
 void nc_dsa_radix_topk_rows(const float* scores, int score_stride, int32_t* topk_out, int pos_start, int T, int topk,
-                            int threads, cudaStream_t stream);
+                            int threads, cudaStream_t stream, void* cand = nullptr);
 
 void nc_mqa_attention(const __nv_bfloat16* q,
                       const void* k_cache, const void* v_cache,
@@ -325,6 +357,22 @@ void nc_mxfp4_experts_gpu_grouped(
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
     cudaStream_t stream, bool use_tc = false);
+
+// The prompt path on RDNA4 (gfx12): tiled, register-only WMMA kernels with a reproducible (fixed-point) sum over a token's experts.
+// nc_moe_tiled_supported: this device and these dimensions have them (NC_MOE_KERNEL=old keeps nc_mxfp4_experts_gpu_grouped).
+// Groups hold at most 64 tasks and start at multiples of 16 (h_groups: the host copy, for cutting the groups into passes of at most
+// scratch_tasks tasks); latent_tiled holds scratch_tasks x latent_dim, inter_scratch scratch_tasks x inter_dim values.  The sums go into
+// accum_fixed [T, latent_dim], which the caller zeroes; nc_moe_accum_to_f32 converts them.  Returns the number of passes.
+// The experts' MX scales must be 2^(e - 127) with 2 <= e <= 127: nc_moe_scales_ok.
+bool nc_moe_tiled_supported(int latent_dim, int inter_dim);
+bool nc_moe_scales_ok(const uint8_t* scales, size_t n);
+int nc_mxfp4_experts_tiled(const __nv_bfloat16* latent_in, const GpuExpertGroup* d_groups, const GpuExpertGroup* h_groups, int n_groups,
+                           const int32_t* d_group_tok_ids, const float* d_group_weights,
+                           __nv_bfloat16* latent_tiled, __nv_bfloat16* inter_scratch, int scratch_tasks, long long* accum_fixed,
+                           int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream);
+void nc_moe_accum_to_f32(const long long* accum_fixed, float* latent_accum, int64_t n, cudaStream_t stream);
+// Unit test: counts[0] = positive floats whose activation differs from the exact path's, counts[1] = those that take the exact path.
+void nc_moe_activation_check(uint32_t* d_counts, float clamp_scale, cudaStream_t stream);
 
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,
