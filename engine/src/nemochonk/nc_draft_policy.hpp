@@ -73,10 +73,7 @@ struct MtpDraftPolicy {
     // conf: every draft made; the first `kept` were verified, `accepted` of them taken
     void observe(const std::vector<float>& conf, int kept, int accepted, double drafts_ms, double rest_ms) {
         if (kept < 0 || kept >= D) return;
-        if (!conf.empty()) {
-            average(draft_ms, n_draft, drafts_ms / (double)conf.size());
-            drafts_ms = std::min(drafts_ms, 2.0 * draft_ms * (double)conf.size());
-        }
+        if (!conf.empty()) average(draft_ms, n_draft, drafts_ms / (double)conf.size());
         if (n_steps++ >= 4) rest_ms = std::min(rest_ms, 2.0 * std::max(verify_ms(kept), st / sw));      // one slow step (a KV growth) counts at most double
         for (double* x : {&sw, &sm, &smm, &st, &smt}) *x *= 0.97;
         sw += 1.0; sm += kept; smm += (double)kept * kept; st += rest_ms; smt += kept * rest_ms;

@@ -524,6 +524,53 @@ static bool test_draft_policy() {
     return ok;
 }
 
+// The parts of the draft policy that steady regimes do not need, each against the case it is there for (without that part: the number behind it):
+// learnt acceptance, the probes, the damping of slow drafts and of slow steps.  A draft of probability p is accepted with trust * p.
+static bool test_draft_policy_changes() {
+    struct Case { const char* what; double base, slope, trust0, trust, draft_stall, step_stall, least; };
+    const Case cases[] = {{"overconfident head", 18, 3, 0.25, 0.25, 0, 0, 0.95},       // 0.78
+                          {"drafts stop paying", 12, 6, 1.0, 0.1, 0, 0, 0.90},         // 0.48
+                          {"drafts start to pay", 18, 3, 0.02, 1.0, 0, 0, 1.00},       // 0.65
+                          {"slow drafts", 18, 3, 1.0, 1.0, 400, 0, 1.05},              // 0.90
+                          {"slow steps", 18, 3, 1.0, 1.0, 0, 2000, 1.05}};             // 1.01
+    std::mt19937 rng(1);
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    const int max_d = 3;
+    bool ok = true;
+    std::string line;
+    for (const Case& c : cases) {
+        auto draw = [&](float& p, double trust) { p = (float)(u(rng) < 0.7 ? 0.9 + 0.1 * u(rng) : 0.45 * u(rng)); return u(rng) < trust * p; };
+        auto cost = [&](int drafts, int kept) { return 1.4 * drafts + c.base + c.slope * kept; };     // without the stalls: they are nobody's fault
+        double fixed = 0.0, mean = 0.0;
+        for (int d = 0; d <= max_d; ++d) {
+            double tok = 0;
+            for (int i = 0; i < 8000; ++i) { bool alive = true; for (int k = 0; k < d; ++k) { float p; alive = draw(p, c.trust) && alive; tok += alive; } tok += 1; }
+            fixed = std::max(fixed, tok / 8000 / cost(d, d));
+        }
+        for (int rep = 0; rep < 8; ++rep) {
+            MtpDraftPolicy pol;
+            double tok = 0, ms = 0;
+            for (int i = 0; i < 6000; ++i) {
+                pol.begin(max_d);
+                std::vector<float> conf; std::vector<uint8_t> hit;
+                while (pol.more(conf, max_d)) { float p; hit.push_back(draw(p, i < 2000 ? c.trust0 : c.trust)); conf.push_back(p); }
+                const int n = (int)conf.size(), kept = pol.keep(conf);
+                int a = 0; while (a < kept && hit[(size_t)a]) ++a;
+                pol.observe(conf, kept, a, 1.4 * n + (n && u(rng) < 0.01 ? c.draft_stall : 0.0),
+                            std::max(1.0, (c.base + c.slope * kept) * (1.0 + 0.1 * nd(rng))) + (u(rng) < 0.01 ? c.step_stall : 0.0));
+                if (i >= 3000) { tok += 1 + a; ms += cost(n, kept); }
+            }
+            mean += tok / ms / fixed / 8;
+        }
+        ok = ok && mean > c.least;
+        char buf[96]; std::snprintf(buf, sizeof buf, "%s%s %.2f", line.empty() ? "" : ", ", c.what, mean);
+        line += buf;
+    }
+    std::printf("[%s] draft policy, against the best fixed depth: %s\n", ok ? "PASS" : "FAIL", line.c_str());
+    return ok;
+}
+
 // nc_copy_table: segments of every size around a piece, more of them than one launch takes, land where they should and nowhere else.
 static bool test_copy_table() {
     const size_t N = 40u << 20;
@@ -2242,6 +2289,47 @@ static bool test_copy_segments_mapped() {
     return pass;
 }
 
+// The router words of a prompt pass: three copies of a 4096-token chunk's router output queued at once, each with a word of its own; the
+// data of each must be whole as soon as its word shows this round's number.
+static bool test_pass_words() {
+    const size_t bytes = 4096 * 2 * 10 * sizeof(int32_t), n = bytes / 4, flags = 3 * bytes;
+    uint8_t *h = nullptr, *d = nullptr;
+    uint32_t* d_buf = nullptr;
+    cudaStream_t s = nullptr;
+    bool ok = cudaHostAlloc(&h, flags + 3 * 64, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+              cudaHostGetDevicePointer(reinterpret_cast<void**>(&d), h, 0) == cudaSuccess &&
+              cudaMalloc(reinterpret_cast<void**>(&d_buf), 3 * bytes) == cudaSuccess && cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess;
+    int bad = 0, timeouts = 0;
+    std::vector<uint32_t> want(3 * n);
+    if (ok) std::memset(h, 0, flags + 3 * 64);
+    for (uint32_t round = 1; ok && round <= 60; ++round) {
+        for (size_t i = 0; i < 3 * n; ++i) want[i] = round * 2654435761u + (uint32_t)i;
+        cudaMemcpy(d_buf, want.data(), 3 * bytes, cudaMemcpyHostToDevice);
+        for (size_t k = 0; k < 3; ++k) {
+            NcCopySegs cs;
+            cs.add(d_buf + k * n, d + k * bytes, bytes);
+            nc_copy_segments(cs, s, reinterpret_cast<unsigned int*>(d + flags + k * 64), round);
+            (void)cudaStreamQuery(s);
+        }
+        for (size_t k = 0; k < 3; ++k) {
+            volatile const unsigned int* word = reinterpret_cast<volatile const unsigned int*>(h + flags + k * 64);
+            const auto t0 = std::chrono::steady_clock::now();
+            while (*word != round && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) {}
+            timeouts += *word != round;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            bad += std::memcmp(h + k * bytes, want.data() + k * n, bytes) != 0;
+        }
+        cudaStreamSynchronize(s);
+    }
+    (void)cudaGetLastError();   // the stream queries' "not ready"
+    if (s) cudaStreamDestroy(s);
+    if (d_buf) cudaFree(d_buf);
+    if (h) cudaFreeHost(h);
+    ok = ok && bad == 0 && timeouts == 0;
+    std::printf("[%s] router words of a prompt pass (60 rounds x 3 chunks of %zu KB): bad %d, timeouts %d\n", ok ? "PASS" : "FAIL", bytes / 1024, bad, timeouts);
+    return ok;
+}
+
 // MTP speculative sampling reads the min_p candidates the GPU cut (nc_filter_logits_f32) instead of a full logit row:
 // nc_sampling_dist_from_cands on them must give exactly the distribution nc_sampling_dist gives on the full row
 // (same ids in the same order, same weights), for several temperatures, min_p, top_p and top_k, and with ties.
@@ -3784,6 +3872,7 @@ int main(int argc, char** argv) {
     NC_RUN(test_copy_table);
     NC_RUN(test_draft_top1);
     NC_RUN(test_draft_policy);
+    NC_RUN(test_draft_policy_changes);
     NC_RUN(test_wide_read2);
     NC_RUN(test_dsa_radix_topk_and_mqa);
     NC_RUN(test_fp8_block32_linear);
@@ -3804,6 +3893,7 @@ int main(int argc, char** argv) {
     NC_RUN(test_eprof_peer_interleave_placement);
     NC_RUN(test_gpu_sampling);
     NC_RUN(test_copy_segments_mapped);
+    NC_RUN(test_pass_words);
     NC_RUN(test_pcie_streams_bw);
     NC_RUN(test_spec_dist_gpu_cands);
     NC_RUN(test_mxfp4_tc_grouped_parity);

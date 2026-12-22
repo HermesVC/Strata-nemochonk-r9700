@@ -10,6 +10,7 @@
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -22,6 +23,7 @@
 #include <numeric>
 #include <random>
 #include <thread>
+#include <type_traits>
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <emmintrin.h>
 #endif
@@ -2600,17 +2602,20 @@ struct NcEngine::Impl {
             nc_linear(g.cublas, A, W, C, M, g.d_fp8_deq, g.stream, act_q8, g.d_act_q8, g.fp8_deq_elems);
     }
 
-    // One prompt GEMM of every shape, results thrown away: the BLAS library reads its kernels from disk at the first use of each, 2-6 s that
-    // the first prompt would wait for otherwise.  Touches no model state.
+    // One prompt GEMM of every shape and output type, results thrown away: the BLAS library reads its kernels from disk at the first use of
+    // each, 2-6 s that the first prompt would wait for otherwise.  Touches no model state.
     void warm_up_gemms(GpuCtx& g, int slot, int T, const NcConfig& cfg) {
-        std::vector<std::pair<int, int>> done;               // (N, K)
+        std::vector<std::array<int, 3>> done;                // N, K, float32 output
         auto once = [&](const NcLinearWeight& w, const __nv_bfloat16* in, auto* out) {
-            if (w.N <= 0 || std::find(done.begin(), done.end(), std::make_pair(w.N, w.K)) != done.end()) return;
-            done.push_back({w.N, w.K});
+            const std::array<int, 3> shape{w.N, w.K, std::is_same_v<decltype(out), float*>};
+            if (w.N <= 0 || std::find(done.begin(), done.end(), shape) != done.end()) return;
+            done.push_back(shape);
             linear(g, in, w, out, T);
         };
         cudaMemsetAsync(g.d_normed, 0, (size_t)T * cfg.dim * sizeof(__nv_bfloat16), g.stream);
-        cudaMemsetAsync(g.d_dense_inter, 0, (size_t)T * std::max(cfg.hidden_dim, cfg.expert_hidden_dim) * sizeof(__nv_bfloat16), g.stream);
+        const int inter = std::max(cfg.hidden_dim, cfg.expert_hidden_dim);
+        cudaMemsetAsync(g.d_dense_inter, 0, (size_t)T * inter * sizeof(__nv_bfloat16), g.stream);
+        if (mtp.loaded && slot == (int)gpus.size() - 1 && mtp.linear.K <= inter) once(mtp.linear, g.d_dense_inter, g.d_mtp_x);
         for (const BlockWeights& b : blocks) {               // inputs: d_normed (dim) or zeros of the arena; outputs: buffers no phase keeps
             if (b.gpu_slot != slot) continue;
             once(b.moe.gate, g.d_normed, g.d_router_logits);
@@ -5955,7 +5960,10 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         }
 
         const std::string dump_dir = (do_dump && done == 0) ? opts_.dump_taps_dir : std::string();
-        if (pass && !impl_->run_prompt_blocks(g0, cfg_, subs, chunk, cur_pos_, opts_, stats_, dump_dir, err)) return false;
+        if (pass && !impl_->run_prompt_blocks(g0, cfg_, subs, chunk, cur_pos_, opts_, stats_, dump_dir, err)) {
+            active_tokens_.clear();   // some blocks' GDP states are past cur_pos_ now: reuse_prefix must restore a checkpoint or start over
+            return false;
+        }
         for (int gi = 0; gi < n_gpus && !pass; ++gi) {
             auto& g = impl_->gpus[(size_t)gi];
             NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
