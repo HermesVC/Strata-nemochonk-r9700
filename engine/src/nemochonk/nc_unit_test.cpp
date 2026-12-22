@@ -1,4 +1,5 @@
 // engine/src/nemochonk/nc_unit_test.cpp - Mathematical unit tests for all NemoChonk primitives (CPU + CUDA).
+#include "nc_draft_policy.hpp"
 #include "nc_config.hpp"
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_engine.hpp"
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <array>
 #include <chrono>
 #include <string>
 #include <cmath>
@@ -477,6 +479,48 @@ static bool test_draft_top1() {
         }
     }
     std::printf("[%s] draft token and its probability\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+// The draft policy on synthetic steps: its times stay positive and it earns nearly what the best fixed depth does (in the likely regimes more),
+// even where a draft costs three times the plain step (the last one: only its probes lose there).
+static bool test_draft_policy() {
+    bool ok = true;
+    double worst = 1e9;
+    std::mt19937 rng(1);
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    std::normal_distribution<double> nd(0.0, 1.0);
+    for (const auto& [base, slope, noise] : {std::array<double, 3>{18, 3, 0.1}, {18, 3, 0.3}, {10, 8, 0.25}, {20, 0.5, 0.2}, {5, 14, 0.3}}) {
+        for (const int max_d : {2, 3, 5}) {
+            for (const double sure : {0.2, 0.6, 0.9}) {                       // the share of tokens the head is sure of
+                auto draw = [&](float& p) { const bool s = u(rng) < sure; p = (float)(s ? 0.9 + 0.1 * u(rng) : 0.45 * u(rng)); return u(rng) < p; };
+                auto time = [&](int m) { return std::max(1.0, (base + slope * m) * (1.0 + noise * nd(rng)) + (u(rng) < 0.005 ? 200.0 : 0.0)); };
+                double fixed = 0.0;
+                for (int d = 0; d <= max_d; ++d) {
+                    double tok = 0, ms = 0;
+                    for (int i = 0; i < 4000; ++i) { int a = 0; bool alive = true; for (int k = 0; k < d; ++k) { float p; alive = draw(p) && alive; a += alive; } tok += 1 + a; ms += 1.4 * d + time(d); }
+                    fixed = std::max(fixed, tok / ms);
+                }
+                MtpDraftPolicy pol;
+                double tok = 0, ms = 0;
+                for (int i = 0; i < 6000; ++i) {
+                    pol.begin(max_d);
+                    std::vector<float> conf; std::vector<uint8_t> hit;
+                    while (pol.more(conf, max_d)) { float p; hit.push_back(draw(p)); conf.push_back(p); }
+                    const int kept = pol.keep(conf);
+                    ok = ok && kept >= 0 && kept <= (int)conf.size() && (int)conf.size() <= max_d;
+                    int a = 0; while (a < kept && hit[(size_t)a]) ++a;
+                    const double td = 1.4 * (double)conf.size(), tv = time(kept);
+                    pol.observe(conf, kept, a, td, tv);
+                    ok = ok && pol.ms > 0.0 && pol.st > 0.0 && pol.verify_ms(0) > 0.0 && pol.rate() > 0.0;
+                    if (i >= 2000) { tok += 1 + a; ms += td + tv; }
+                }
+                worst = std::min(worst, tok / ms / fixed);
+            }
+        }
+    }
+    ok = ok && worst > 0.8;
+    std::printf("[%s] draft policy: times positive, at least %.2f of the best fixed depth's tokens per ms\n", ok ? "PASS" : "FAIL", worst);
     return ok;
 }
 
@@ -3171,8 +3215,8 @@ static bool test_dsa_topk_ordered() {
 }
 
 // The filtered indexer path (bound from a sample, candidate lists) keeps exactly the keys of the dense path, in several tiles or one.
-// The other cases need its fallback, whose scalar scores round differently, so a key at the threshold may be another: a cache of equal
-// keys (every score ties), scores that are mostly zero, a sample that misses every good key.
+// The other cases need its fallback: a cache of equal keys (every score ties), scores that are mostly zero, a sample that misses every
+// good key.
 static bool test_dsa_topk_filtered() {
     if (!nc_grouped_mxfp4_tc_supported(0)) { std::printf("[SKIP] filtered DSA top-k: not an RDNA4 device\n"); return true; }
     const int H = 4, D = 128, topk = 2048, T = 300;
@@ -3210,7 +3254,7 @@ static bool test_dsa_topk_filtered() {
                     if (m == 0) nc_dsa_indexer_topk((const __nv_bfloat16*)dq, (const __nv_bfloat16*)dw, (const __nv_bfloat16*)dk, (float*)ds, (int32_t*)dout, kv - T, T, H, D,
                                                     topk, nullptr, nullptr, true, 1, dc);
                     else nc_dsa_indexer_topk_filtered((const __nv_bfloat16*)dq, (const __nv_bfloat16*)dw, (const __nv_bfloat16*)dk, (int32_t*)dout, kv - T, T, topk, ds,
-                                                      m == 1 ? dense_b : (size_t)40 * (49160 + kv / 4 + 4), nullptr, rep == 2 ? n_list.data() : nullptr);
+                                                      m == 1 ? dense_b : (size_t)40 * ((size_t)nc_dsa_filter_list_cap() * 8 + 8 + kv / 4 + 4), nullptr, rep == 2 ? n_list.data() : nullptr);
                     cudaDeviceSynchronize();
                     if (rep < 2) ms[m] = std::min(ms[m], std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
                 }
@@ -3218,7 +3262,7 @@ static bool test_dsa_topk_filtered() {
                 cudaMemcpy(o[m].data(), dout, o[m].size() * 4, cudaMemcpyDeviceToHost);
             }
             uint32_t lo = ~0u, hi = 0; int redo = 0;
-            for (uint32_t n : n_list) { lo = std::min(lo, n); hi = std::max(hi, n); redo += n < (uint32_t)topk || n > 6144u; }
+            for (uint32_t n : n_list) { lo = std::min(lo, n); hi = std::max(hi, n); redo += n < (uint32_t)topk || n > (uint32_t)nc_dsa_filter_list_cap(); }
             // keys only one of the two lists has, per row
             size_t other = 0;
             for (int t = 0; t < T; ++t) {
@@ -3228,7 +3272,7 @@ static bool test_dsa_topk_filtered() {
                 other = std::max(other, d.size());
             }
             const bool lists_ok = kind == 0 ? redo == 0 : kind == 4 ? redo < T / 20 : redo == T;   // 4: a few overflow; 1-3: all rows need the fallback
-            const bool pass = o[1] == o[2] && (redo == 0 ? other == 0 : other <= 2) && lists_ok;
+            const bool pass = o[1] == o[2] && other == 0 && lists_ok;
             ok = ok && pass;
             std::printf("[%s] filtered DSA top-k, %d keys, case %d: at most %zu of 2048 keys differ from the dense path, tiles %s; lists of %u..%u, %d of %d rows by "
                         "the fallback; %.3f -> %.3f ms per %d queries (40 at a time: %.3f)\n", pass ? "PASS" : "FAIL", kv, kind, other, o[1] == o[2] ? "agree" : "DISAGREE", lo,
@@ -3739,6 +3783,7 @@ int main(int argc, char** argv) {
     NC_RUN(test_bf16_p12);
     NC_RUN(test_copy_table);
     NC_RUN(test_draft_top1);
+    NC_RUN(test_draft_policy);
     NC_RUN(test_wide_read2);
     NC_RUN(test_dsa_radix_topk_and_mqa);
     NC_RUN(test_fp8_block32_linear);

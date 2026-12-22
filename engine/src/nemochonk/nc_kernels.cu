@@ -3023,7 +3023,8 @@ __device__ __forceinline__ void d_topk_find_bin(const uint32_t* s_hist, uint32_t
 }
 
 // LIST: the row's candidates are already in cand (n_cand of them, everything from a bound up: k_dsa_scores_filter).  A list that is too
-// short or overflowed is dropped and the row's scores are computed here, with the arithmetic of k_dsa_indexer_scores_vec.
+// short or overflowed (thousands of equal scores: long runs of one token) is dropped and the row's scores are computed here, with the
+// arithmetic and so the bits of k_dsa_scores_filter.
 struct TopkRowScorer { const __nv_bfloat16* q; const __nv_bfloat16* w; const __nv_bfloat16* k; float w_scale; };   // [T, 4, 128], [T, 4], [keys, 128]
 template <bool LIST>
 __global__ void __launch_bounds__(kTopkThreads) k_dsa_topk_ordered(const float* __restrict__ scores, int score_stride,
@@ -3045,24 +3046,33 @@ __global__ void __launch_bounds__(kTopkThreads) k_dsa_topk_ordered(const float* 
 
     auto each_key = [&](auto&& fn) {     // every key of the row
         if constexpr (LIST) {
-            for (int j = tid; j < kv_len; j += kTopkThreads) {
+#if defined(__GFX12__)
+            // one wave per 16 keys: the fragments' rows 0..3 are the query's 4 heads, lanes 0..15 get a key each
+            using rdna4::b8_t;
+            using rdna4::f8_t;
+            const int lane = tid & 31, l16 = lane & 15, half = lane >> 4;
+            const short* qr = reinterpret_cast<const short*>(sc.q) + ((int64_t)t * 4 + min(l16, 3)) * 128 + half * 8;
+            b8_t qa[8];
+            #pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                qa[ks] = *reinterpret_cast<const b8_t*>(qr + ks * 16);
+                if (l16 > 3) qa[ks] = b8_t{0, 0, 0, 0, 0, 0, 0, 0};
+            }
+            float wv[4];
+            #pragma unroll
+            for (int h = 0; h < 4; ++h) wv[h] = nc_bf16_to_f32_dev(sc.w[(int64_t)t * 4 + h]) * sc.w_scale;
+            for (int j0 = (tid >> 5) * 16; j0 < kv_len; j0 += (kTopkThreads >> 5) * 16) {
+                const int j = j0 + l16;
+                const short* kr = reinterpret_cast<const short*>(sc.k) + (int64_t)min(j, kv_len - 1) * 128 + half * 8;
+                f8_t acc = rdna4::kZero8;
+                #pragma unroll
+                for (int ks = 0; ks < 8; ++ks) acc += rdna4::d_wmma(qa[ks], *reinterpret_cast<const b8_t*>(kr + ks * 16), rdna4::kZero8);
                 float total = 0.0f;
                 #pragma unroll
-                for (int h = 0; h < 4; ++h) {
-                    float dot = 0.0f;
-                    for (int d = 0; d < 128; d += 8) {
-                        const uint4 a = *reinterpret_cast<const uint4*>(sc.q + ((int64_t)t * 4 + h) * 128 + d), b = *reinterpret_cast<const uint4*>(sc.k + (int64_t)j * 128 + d);
-                        const uint32_t x[4] = {a.x, a.y, a.z, a.w}, y[4] = {b.x, b.y, b.z, b.w};
-                        #pragma unroll
-                        for (int i = 0; i < 4; ++i) {
-                            const float2 u = nc_bf162_to_f32x2_dev(x[i]), v = nc_bf162_to_f32x2_dev(y[i]);
-                            dot = fmaf(u.x, v.x, fmaf(u.y, v.y, dot));
-                        }
-                    }
-                    total = fmaf(nc_bf16_to_f32_dev(sc.w[(int64_t)t * 4 + h]) * sc.w_scale, fmaxf(0.0f, dot), total);
-                }
-                fn(float_to_ordered_u32(total), j);
+                for (int h = 0; h < 4; ++h) total = fmaf(wv[h], fmaxf(0.0f, acc[h]), total);
+                if (half == 0 && j < kv_len) fn(float_to_ordered_u32(total), j);
             }
+#endif
             return;
         }
         for (int j = tid * 4; j < kv_len; j += 4 * kTopkThreads) {
@@ -3463,6 +3473,14 @@ void nc_dsa_indexer_scores(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_id
 
 }
 
+int nc_dsa_filter_list_cap() {
+#if defined(STRATA_USE_HIP)
+    return kIdxFilterCand;
+#else
+    return 0;
+#endif
+}
+
 // Bytes per row of the candidate scratch nc_dsa_radix_topk_rows can use.
 size_t nc_dsa_topk_cand_bytes() {
 #if defined(STRATA_USE_HIP)
@@ -3472,8 +3490,8 @@ size_t nc_dsa_topk_cand_bytes() {
 #endif
 }
 
-static bool nc_topk_ordered_choice() {
 #if defined(STRATA_USE_HIP)
+static bool nc_topk_ordered_choice() {
     static const bool old_kernel = [] {
         const char* e = std::getenv("NC_TOPK_KERNEL");
         if (e && std::strcmp(e, "old") != 0 && std::strcmp(e, "ordered") != 0)
@@ -3481,10 +3499,8 @@ static bool nc_topk_ordered_choice() {
         return e && std::strcmp(e, "old") == 0;
     }();
     return !old_kernel;
-#else
-    return false;   // measured on RDNA4 only
-#endif
 }
+#endif
 
 void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          const __nv_bfloat16* idx_k_cache,

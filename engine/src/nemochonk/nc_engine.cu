@@ -1,6 +1,7 @@
 // engine/src/nemochonk/nc_engine.cu - Native Strata 1x/2x GPU Layer-Split + Shortcut MoE Overlap Engine
 // Supports Mistral 5 NemoChonk-Nano-95B AND NemoChonk-Flash-422B (BF16 + FP8-E4M3 block-32 dense,
 // MXFP4 + Strata S4_K/S3_K/S2_K routed experts, GDP, DSA MQA, Wide Residual, MTP).
+#include "nc_draft_policy.hpp"
 #include "nc_engine.hpp"
 #include "nc_elastic.hpp"
 #define NC_MMPROJ_STB_IMPL
@@ -381,7 +382,8 @@ struct GpuCtx {
     // --prefill-experts gpu: VRAM staging for the experts a forward routes to but the cache does not hold.  Three users in turn:
     // prompt passes as a ring of groups (stage_ring); prompt chunks without passes from slot 0 up, one MoE layer at a time (the copies
     // of layer l+1 are issued after the host saw layer l+1's router event, which follows layer l's staged experts on `stream`); decode
-    // windows as a cache of experts (stage_tags).  A change of user is safe because every window and chunk ends in a host wait.
+    // windows as a cache of experts (stage_tags).  A change of user is safe: a window's first copy follows its first router word, which is
+    // queued behind every earlier kernel, and a pass waits for a group's last use before it refills it.
     uint8_t*    d_stage_pool = nullptr;
     int         stage_slots = 0;
     size_t      stage_slot_bytes = 0;
@@ -445,7 +447,6 @@ struct GpuCtx {
     int  stage_ring_head = 0;
     int  stage_group_slots = 0;
     int  super_tokens = 0;              // 0: no prompt passes (every forward takes the per-chunk path)
-    std::vector<cudaEvent_t> ev_router_sub;   // one per chunk of a pass: its router output has reached the host
 
     float* d_streams = nullptr;
     __nv_bfloat16* d_emb_in = nullptr;
@@ -533,10 +534,11 @@ struct GpuCtx {
     // A prompt pass moves its lists with copy kernels (a memcpy would queue behind the staging copies on the DMA engine) through this
     // mapped, coherent memory: with the ordinary pinned buffers above neither side is sure to see the other's writes (hip_compat
     // host_alloc).  To the GPU: groups at 0, token ids at pass_tok_at, weights at pass_wt_at; to the host: the routers' output at
-    // pass_router_at (queue_prompt_router).
+    // pass_router_at and, per chunk of the pass, a sequence word on a cache line of its own at pass_flag_at (queue_prompt_router).
     uint8_t* h_pass_lists = nullptr;
     uint8_t* d_pass_lists = nullptr;
-    size_t   pass_tok_at = 0, pass_wt_at = 0, pass_router_at = 0;
+    size_t   pass_tok_at = 0, pass_wt_at = 0, pass_router_at = 0, pass_flag_at = 0;
+    unsigned int pass_seq = 0;
 
     // Event-pipelined MoE dispatch (zero GPU-idle stream syncs + single D2H router & 640B H2D task packet!)
     uint8_t*       d_router_d2h = nullptr;
@@ -692,8 +694,6 @@ struct GpuCtx {
         }
         if (ev_router) { cudaEventDestroy(ev_router); ev_router = nullptr; }
         if (ev_h2d_groups) { cudaEventDestroy(ev_h2d_groups); ev_h2d_groups = nullptr; }
-        for (cudaEvent_t& ev : ev_router_sub) if (ev) cudaEventDestroy(ev);
-        ev_router_sub.clear();
         for (StageGroup& sg : stage_ring) {
             if (sg.copied) cudaEventDestroy(sg.copied);
             if (sg.used) cudaEventDestroy(sg.used);
@@ -1191,87 +1191,7 @@ struct NcEngine::Impl {
     int mtp_eff_depth = 3;
     int mtp_cooldown = 0;
 
-    // --mtp-policy cost: how many tokens to draft, decided draft by draft from what the head itself says about each (its softmax
-    // probability, nc_draft_top1_f32).  Drafts are only proposals, so any rule gives the same answers; this one maximizes tokens per
-    // millisecond.  With rate = the tokens per ms of late, a step that verifies m drafts is worth
-    //     stop(m) = 1 + p1 + p1 p2 + .. (m terms) - rate * verify_ms(m),
-    // p_k = how often drafts of that probability were accepted.  After each draft: go on if one more draft is worth more in expectation
-    // than the best stop now; at the end the window takes the best m (weak last drafts are dropped).
-    // In practice the T=1 and verify-window kernels round rows differently and the sampling RNG draws per step, so with this policy (which
-    // follows wall time) two runs can differ at a near-tie - output comparisons pin --mtp-policy threshold or --mtp-adaptive 0.  The
-    // state is kept across requests: step times belong to the machine, acceptance re-converges in a few dozen steps.
-    struct MtpDraftPolicy {
-        static constexpr int D = 6, B = 8;               // up to 5 drafts; probability bins
-        double acc[B] = {0.1, 0.3, 0.47, 0.62, 0.76, 0.87, 0.94, 0.98};   // accepted share per bin, starting at the bins' centres
-        double seen[B] = {1, 1, 1, 1, 1, 1, 1, 1};                        // recent drafts per bin
-        double draft_ms = 0.0;
-        int    n_draft = 0, n_steps = 0;
-        // time of the verify window and the rest of a step against m: a line through the recent steps, so that a window size seldom used
-        // keeps up with the others.  Sums of w, m, m^2, t, m t; the start is a guess of 18 + 3 m ms with the weight of two steps.
-        double sw = 2.0, sm = 3.0, smm = 5.0, st = 45.0, smt = 69.0;
-        double tokens = 0.0, ms = 0.0;                                    // recent output and time
-        int64_t steps = 0;
-        int    forced = -1;                                               // this step's depth when it only serves the measurements
-
-        static int bin(float p) {
-            static constexpr float edge[B - 1] = {0.2f, 0.4f, 0.55f, 0.7f, 0.82f, 0.92f, 0.97f};
-            int b = 0;
-            while (b < B - 1 && p >= edge[b]) ++b;
-            return b;
-        }
-        double rate() const { return ms > 0.0 ? tokens / ms : 0.0; }
-        double verify_ms(int m) const {
-            const double var = sw * smm - sm * sm, slope = var > 1e-3 * sw * sw ? std::max(0.0, (sw * smt - sm * st) / var) : 3.0;
-            return st / sw + slope * (m - sm / sw);
-        }
-        double chain(const std::vector<float>& conf, int m) const { double p = 1.0; for (int k = 0; k < m; ++k) p *= acc[bin(conf[(size_t)k])]; return p; }
-        double stop(const std::vector<float>& conf, int m) const {
-            double e = 1.0, p = 1.0;
-            for (int k = 0; k < m; ++k) { p *= acc[bin(conf[(size_t)k])]; e += p; }
-            return e - rate() * verify_ms(m);
-        }
-        int best(const std::vector<float>& conf) const {
-            int m = 0;
-            for (int k = 1; k <= (int)conf.size(); ++k) if (stop(conf, k) > stop(conf, m)) m = k;
-            return m;
-        }
-        void begin(int max_d) {
-            max_d = std::min(max_d, D - 1);
-            // every depth once, twice over; later, where drafting does not pay nothing would show that it does again: one draft every 8 steps
-            forced = n_steps < 2 * (max_d + 1) ? n_steps % (max_d + 1) : (++steps % 8 == 0 ? -2 : -1);
-        }
-        bool more(const std::vector<float>& conf, int max_d) const {
-            const int i = (int)conf.size();
-            if (i >= std::min(max_d, D - 1)) return false;
-            if (forced >= 0) return i < forced;
-            if (forced == -2 && i == 0) return true;
-            const double now = stop(conf, best(conf)), p = chain(conf, i), here = stop(conf, i) + rate() * (verify_ms(i) - verify_ms(i + 1));
-            double all = 0.0, next = 0.0;
-            for (int b = 0; b < B; ++b) { all += seen[b]; next += seen[b] * std::max(now, here + p * acc[b]); }
-            return next / all - rate() * draft_ms > now;
-        }
-        int keep(const std::vector<float>& conf) const { return forced >= 0 ? (int)conf.size() : forced == -2 ? std::max(1, best(conf)) : best(conf); }
-        static void average(double& x, int& n, double v) {                // the first two plainly, later ones slowly; an outlier counts at most double
-            if (n >= 2) v = std::min(v, 2.0 * x);
-            x = n == 0 ? v : n == 1 ? 0.5 * (x + v) : 0.9 * x + 0.1 * v;
-            ++n;
-        }
-        // conf: every draft made; the first `kept` were verified, `accepted` of them taken
-        void observe(const std::vector<float>& conf, int kept, int accepted, double drafts_ms, double rest_ms) {
-            if (kept < 0 || kept >= D) return;
-            if (!conf.empty()) average(draft_ms, n_draft, drafts_ms / (double)conf.size());
-            if (n_steps++ >= 4) rest_ms = std::min(rest_ms, 2.0 * verify_ms(kept));
-            for (double* x : {&sw, &sm, &smm, &st, &smt}) *x *= 0.97;
-            sw += 1.0; sm += kept; smm += (double)kept * kept; st += rest_ms; smt += kept * rest_ms;
-            for (int k = 0; k < kept && k <= accepted; ++k) {             // the drafts after the first rejected one were not tested
-                const int b = bin(conf[(size_t)k]);
-                acc[b] += 0.05 * ((k < accepted ? 1.0 : 0.0) - acc[b]);
-            }
-            for (float p : conf) { for (double& x : seen) x *= 0.99; seen[bin(p)] += 1.0; }
-            tokens = 0.98 * tokens + 1.0 + accepted;
-            ms = 0.98 * ms + drafts_ms + rest_ms;
-        }
-    } mtp_policy;
+    MtpDraftPolicy mtp_policy;   // --mtp-policy cost
 
     void sync_suffix_and_append(const std::vector<int>& committed, int pending_token) {
         if (!suffix_drafter) return;
@@ -1345,7 +1265,7 @@ struct NcEngine::Impl {
         ofs.write(reinterpret_cast<const char*>(buf.data()), (std::streamsize)(n * sizeof(float)));
     }
 
-    // --dump-taps: the residual streams after the first blocks and the last one
+    // --dump-taps: the residual streams after the first blocks and the last one (of a prompt pass its last chunk, as embed.bin)
     void dump_block_streams(int gpu_slot, const float* d_streams, size_t n, int b, const std::string& dir) {
         if (b > 5 && b != (int)blocks.size() - 1) return;
         char name[32];
@@ -2680,6 +2600,37 @@ struct NcEngine::Impl {
             nc_linear(g.cublas, A, W, C, M, g.d_fp8_deq, g.stream, act_q8, g.d_act_q8, g.fp8_deq_elems);
     }
 
+    // One prompt GEMM of every shape, results thrown away: the BLAS library reads its kernels from disk at the first use of each, 2-6 s that
+    // the first prompt would wait for otherwise.  Touches no model state.
+    void warm_up_gemms(GpuCtx& g, int slot, int T, const NcConfig& cfg) {
+        std::vector<std::pair<int, int>> done;               // (N, K)
+        auto once = [&](const NcLinearWeight& w, const __nv_bfloat16* in, auto* out) {
+            if (w.N <= 0 || std::find(done.begin(), done.end(), std::make_pair(w.N, w.K)) != done.end()) return;
+            done.push_back({w.N, w.K});
+            linear(g, in, w, out, T);
+        };
+        cudaMemsetAsync(g.d_normed, 0, (size_t)T * cfg.dim * sizeof(__nv_bfloat16), g.stream);
+        cudaMemsetAsync(g.d_dense_inter, 0, (size_t)T * std::max(cfg.hidden_dim, cfg.expert_hidden_dim) * sizeof(__nv_bfloat16), g.stream);
+        for (const BlockWeights& b : blocks) {               // inputs: d_normed (dim) or zeros of the arena; outputs: buffers no phase keeps
+            if (b.gpu_slot != slot) continue;
+            once(b.moe.gate, g.d_normed, g.d_router_logits);
+            once(b.moe.down_proj, g.d_normed, g.d_latent_normed);
+            once(b.moe.up_proj, g.d_dense_inter, g.d_routed_out);
+            once(b.moe.shared_w2, g.d_dense_inter, g.d_shared_out);
+            once(b.dense.w2, g.d_dense_inter, g.d_ffn_out);
+            once(b.gdp.wo, g.d_dense_inter, g.d_mixer_out);
+            once(b.dsa.wo, g.d_dense_inter, g.d_mixer_out);
+        }
+        for (const BlockWeights& b : blocks) {               // these write over the arena's zeros
+            if (b.gpu_slot != slot) continue;
+            once(b.moe.shared_w1, g.d_normed, g.d_shared_inter);
+            once(b.dense.w1, g.d_normed, g.d_dense_inter);
+            once(b.gdp.w_fused_in, g.d_normed, g.d_gdp_fused);
+            once(b.dsa.w_fused_in, g.d_normed, g.d_dsa_fused);
+            once(b.dsa.idx_wq_b, g.d_normed, g.d_idx_q);
+        }
+    }
+
     void run_gdp_mixer(GpuCtx& g, const GdpWeights& w, GdpState& st, const NcConfig& cfg,
                        const __nv_bfloat16* x_in, __nv_bfloat16* x_out, int T,
                        const uint8_t* x_q8_pre = nullptr) {
@@ -2938,32 +2889,32 @@ struct NcEngine::Impl {
         cudaEventRecord(g.ev_submit, g.stream);
     }
 
-    // GpuCtx::mapped: waits until a copy kernel on g.stream has written `seq` into the mapped word, i.e. everything queued before it is
-    // done and what it copied is there. The queued work is submitted first (Windows hands it to the GPU only at a marker); a word
-    // that never comes ends the process after a real sync has had the chance to report an error (the alternative is to go on
-    // with what an earlier copy left there).
-    void wait_word(GpuCtx& g, unsigned int seq) {
+    // Waits until a copy kernel on g.stream has written `seq` into *flag (mapped memory), i.e. everything queued before it is done and what
+    // it copied is there. The queued work is submitted first (Windows hands it to the GPU only at a marker). A word that does not
+    // come within 2 s gets a real sync, which reports an error if there is one; false: the word never came.
+    static bool await_word(GpuCtx& g, volatile const unsigned int* flag, unsigned int seq, cudaError_t& e) {
         submit_queued(g);
-        volatile const unsigned int* flag = reinterpret_cast<volatile const unsigned int*>(g.hm(g.map_flag));
+        e = cudaSuccess;
         const auto t0 = std::chrono::steady_clock::now();
         for (uint32_t spin = 1; *flag != seq; ++spin) {
             nc_cpu_pause();
             if ((spin & 0xFFFu) == 0 && std::chrono::steady_clock::now() - t0 > std::chrono::seconds(2)) {
-                const cudaError_t e = cudaStreamSynchronize(g.stream);
-                static bool warned = false;
-                if (!warned && *flag == seq) {
-                    warned = true;
-                    std::fprintf(stderr, "[nc] warning: a mapped word took more than 2 s (the queued work was not submitted?)\n");
-                }
-                if (*flag != seq) {
-                    std::fprintf(stderr, "[nc] FATAL: a GPU result never reached mapped host memory (word %u, want %u; %s)\n",
-                                 *flag, seq, cudaGetErrorString(e));
-                    std::abort();
-                }
+                e = cudaStreamSynchronize(g.stream);
+                if (*flag != seq) return false;
                 break;
             }
         }
         std::atomic_thread_fence(std::memory_order_acquire);
+        return true;
+    }
+    // The same for decode-sized forwards (GpuCtx::mapped). Without the word the process ends: the alternative is to go on with what an
+    // earlier copy left there.
+    void wait_word(GpuCtx& g, unsigned int seq) {
+        volatile const unsigned int* flag = reinterpret_cast<volatile const unsigned int*>(g.hm(g.map_flag));
+        cudaError_t e;
+        if (await_word(g, flag, seq, e)) return;
+        std::fprintf(stderr, "[nc] FATAL: a GPU result never reached mapped host memory (word %u, want %u; %s)\n", *flag, seq, cudaGetErrorString(e));
+        std::abort();
     }
 
     // The router output of this layer (queue_moe_router): from mapped memory to the host buffers the plan and the CPU experts read
@@ -3911,8 +3862,11 @@ struct NcEngine::Impl {
         prof3(NcTag::RouterTopk);
         linear(g, shortcut_in, m.down_proj, g.d_latent_in + (size_t)r.off * L, r.n);
         prof3(NcTag::RouterDownProj, nc_prof_weight_bytes(m.down_proj));
-        nc_copy_mapped(g.d_topk_ids + at, g.d_pass_lists + g.pass_router_at + at * sizeof(int32_t), 2 * n * sizeof(int32_t), g.stream);
-        cudaEventRecord(g.ev_router_sub[(size_t)sub], g.stream);
+        // the host reads it as soon as the word is there; an event would complete only with everything submitted together with it
+        NcCopySegs cs;
+        cs.add(g.d_topk_ids + at, g.d_pass_lists + g.pass_router_at + at * sizeof(int32_t), 2 * n * sizeof(int32_t));
+        nc_copy_segments(cs, g.stream, reinterpret_cast<unsigned int*>(g.d_pass_lists + g.pass_flag_at + (size_t)sub * 64), g.pass_seq);
+        submit_queued(g);
         prof3(NcTag::RouterD2h);
     }
 
@@ -3930,8 +3884,11 @@ struct NcEngine::Impl {
         for (auto& b : prompt_buckets) b.clear();
         for (size_t s = 0; s < subs.size(); ++s) {
             const int64_t t0 = tr ? NcProfiler::now() : 0;
-            const cudaError_t e_router = cudaEventSynchronize(g.ev_router_sub[s]);
-            if (e_router != cudaSuccess) { err = std::string("prompt pass: the GPU failed before the router's output: ") + cudaGetErrorString(e_router); return false; }
+            cudaError_t e_router;
+            if (!await_word(g, reinterpret_cast<volatile const unsigned int*>(g.h_pass_lists + g.pass_flag_at + s * 64), g.pass_seq, e_router)) {
+                err = std::string("prompt pass: the router's output never reached the host: ") + cudaGetErrorString(e_router);
+                return false;
+            }
             const int64_t t1 = tr ? NcProfiler::now() : 0;
             if (tr) prof.span(NcSpan::RouterWait, t0, t1);
             const int n = subs[s].n * K;
@@ -4093,6 +4050,7 @@ struct NcEngine::Impl {
             const bool moe = bw.spec.ffn == FfnKind::MOE;
             prof.set_block(b);
             const uint64_t lru0 = bw.moe.lru_clock;
+            ++g.pass_seq;                       // this block's router words
             auto ffn_shared = [&](float* streams, int n) {
                 nc_wide_read_rmsnorm(streams, bw.ffn_conn.d_read_logit, bw.ffn_norm, g.d_ffn_in, n, H, R, cfg.norm_eps, g.stream);
                 prof3(NcTag::FfnNorm);
@@ -4155,7 +4113,7 @@ struct NcEngine::Impl {
                 if (can_promote(bw.moe, promote)) launch_promotions(g, bw.moe, promote, n_tok, lru0, stats);
             }
             prof1(NcTag::Block);
-            if (!dump_dir.empty()) dump_block_streams(0, g.d_streams, (size_t)n_tok * R * H, b, dump_dir);
+            if (!dump_dir.empty()) dump_block_streams(0, g.d_streams + (size_t)subs.back().off * R * H, (size_t)subs.back().n * R * H, b, dump_dir);
         }
         return true;
     }
@@ -4787,10 +4745,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             g.pass_wt_at = g.pass_tok_at + up16(max_task_list * sizeof(int32_t));
             g.pass_router_at = g.pass_wt_at + up16(max_task_list * sizeof(float));
             const size_t router_b = pass_tokens * K * (sizeof(int32_t) + sizeof(float));
-            NC_CUDA_CHECK(cudaHostAlloc(&g.h_pass_lists, g.pass_router_at + up16(router_b), cudaHostAllocMapped | cudaHostAllocPortable));
+            g.pass_flag_at = (g.pass_router_at + router_b + 127) & ~size_t(63);
+            const size_t lists_b = g.pass_flag_at + (size_t)pass_chunks * 64;
+            NC_CUDA_CHECK(cudaHostAlloc(&g.h_pass_lists, lists_b, cudaHostAllocMapped | cudaHostAllocPortable));
+            std::memset(g.h_pass_lists + g.pass_flag_at, 0, lists_b - g.pass_flag_at);
+            g.pass_seq = 0;
             NC_CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&g.d_pass_lists), g.h_pass_lists, 0));
-            g.ev_router_sub.resize((size_t)(g.super_tokens / Tmax));
-            for (cudaEvent_t& ev : g.ev_router_sub) NC_CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
             for (GpuCtx::StageGroup& sg : g.stage_ring) {
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&sg.copied, cudaEventDisableTiming));
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&sg.used, cudaEventDisableTiming));
@@ -4801,6 +4761,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_task_pkt = g.dev_alloc<GpuTaskPacket>(GpuCtx::TASK_PKT_RING, err))) return false;
         NC_CUDA_CHECK(cudaMallocHost(&g.h_task_pkt, (size_t)GpuCtx::TASK_PKT_RING * sizeof(GpuTaskPacket)));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_router, cudaEventDisableTiming));
+        NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_submit, cudaEventDisableTiming));
         NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_h2d_groups, cudaEventDisableTiming));
         for (int ri = 0; ri < GpuCtx::CPU_OUT_RING; ++ri) {
             NC_CUDA_CHECK(cudaMallocHost(&g.h_latent_cpu_ring[ri], (size_t)Tmax * L * sizeof(float)));
@@ -5482,6 +5443,14 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                      total_peer_exp, placement_.expert_ram_gib);
     }
     impl_->window_stage_keep = opts.window_stage_keep;
+    if (!impl_->is_gguf && opts_.max_chunk > 6) {
+        for (int gi = 0; gi < n_gpus; ++gi) {
+            auto& g = impl_->gpus[(size_t)gi];
+            NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+            impl_->warm_up_gemms(g, gi, opts_.max_chunk, cfg_);
+            NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
+        }
+    }
 #if defined(__HIP_PLATFORM_AMD__)
     const bool mtp_gfx12 = nc_grouped_mxfp4_tc_supported(0);   // the cost policy was measured on RDNA4 only
 #else
@@ -5526,7 +5495,6 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             NC_CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&g.d_map), g.h_map, 0));
             g.map_seq = 0;
             g.mapped = true;
-            NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_submit, cudaEventDisableTiming));
             g.map_flush = 1u | 2u | 8u | 16u;   // measured best on the R9700 (plain decode 42.4 -> 45.1 tok/s vs none)
             if (const char* f = std::getenv("NC_MAP_FLUSH")) g.map_flush = (unsigned int)std::strtoul(f, nullptr, 0) & 31u;
             if (const char* f = std::getenv("NC_MAP_PARTS")) g.map_parts = (unsigned int)std::strtoul(f, nullptr, 0) & 31u;
@@ -6178,7 +6146,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
 bool NcEngine::wait_idle(std::string& err) {
     for (auto& g : impl_->gpus) {
         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
-        const cudaError_t e = cudaStreamSynchronize(g.stream);
+        cudaError_t e = cudaStreamSynchronize(g.stream);
+        if (e == cudaSuccess && g.copy_stream) e = cudaStreamSynchronize(g.copy_stream);
         if (e != cudaSuccess) { err = std::string("the GPU failed: ") + cudaGetErrorString(e); return false; }
     }
     return true;
@@ -6217,7 +6186,7 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     std::vector<float> conf;                                    // the probability of every draft made
     auto t_verify = std::chrono::steady_clock::now();           // the end of the drafts
     struct CostScope {
-        Impl::MtpDraftPolicy& pol; const bool on; const int& drafts; const int& accepted; const bool& lookup; const bool& done;
+        MtpDraftPolicy& pol; const bool on; const int& drafts; const int& accepted; const bool& lookup; const bool& done;
         const std::vector<float>& conf; const std::chrono::steady_clock::time_point& t_verify;
         const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~CostScope() {
