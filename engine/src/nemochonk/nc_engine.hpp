@@ -54,7 +54,7 @@ struct NcEngineOpts {
     int mtp_depth = 3;                  // 1..5 draft steps when load_mtp=true
     bool mtp_adaptive = true;           // --mtp-adaptive 0|1: adapt the draft depth (--mtp-policy says how)
     int mtp_policy = -1;                // --mtp-policy cost|threshold: adaptive depth by expected tokens per millisecond
-                                        // (measured step times, per-position acceptance) or by acceptance-EMA thresholds;
+                                        // (measured step times, the head's confidence in each draft) or by acceptance-EMA thresholds;
                                         // -1 = cost on RDNA4 (gfx12, where it was measured), threshold elsewhere
     bool mtp_sample = true;             // also draft for temperature > 0 (exact speculative sampling, step_mtp_sample)
     int mtp_draft_vocab = 0;            // --mtp-draft-vocab N: an MTP draft picks its token among the first N ids only (a
@@ -337,6 +337,8 @@ public:
     bool read_final_hidden(int row, std::vector<float>& out, std::string& err);
     // Tokens forward_tokens takes in one prompt pass; feeding a long prompt in smaller pieces copies the experts more often.
     int prompt_pass_tokens() const;
+    // Waits for everything queued: a prompt pass without output returns while the GPU still works on it.
+    bool wait_idle(std::string& err);
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
 

@@ -156,7 +156,6 @@ struct MoeLayerWeights {
     // Per-layer expert geometry & format (MXFP4, K-quant Q4_K/Q6_K/Q5_K/Q3_K/Q8_0, or Strata S_K!)
     ExpertBytes eb;
     bool is_kquant = false;
-    bool tiled_ok = false;               // the experts' MX scales are in the range of the tiled prompt kernels (nc_moe_scales_ok)
     NcQuantType w1_qtype = NcQuantType::MXFP4_OCP;
     NcQuantType w2_qtype = NcQuantType::MXFP4_OCP;
     std::string gguf_up_exps;
@@ -379,9 +378,10 @@ struct GpuCtx {
     size_t max_linear_elems = 0;
     size_t max_linear_io = 0;
 
-    // --prefill-experts gpu: VRAM staging for the experts a prompt chunk routes to but the cache does not hold.  One MoE layer
-    // at a time: the copies of layer l+1 are issued after the host saw layer l+1's router event, which follows layer l's
-    // staged experts on `stream`, so the area is free again by then.
+    // --prefill-experts gpu: VRAM staging for the experts a forward routes to but the cache does not hold.  Three users in turn:
+    // prompt passes as a ring of groups (stage_ring); prompt chunks without passes from slot 0 up, one MoE layer at a time (the copies
+    // of layer l+1 are issued after the host saw layer l+1's router event, which follows layer l's staged experts on `stream`); decode
+    // windows as a cache of experts (stage_tags).  A change of user is safe because every window and chunk ends in a host wait.
     uint8_t*    d_stage_pool = nullptr;
     int         stage_slots = 0;
     size_t      stage_slot_bytes = 0;
@@ -433,6 +433,7 @@ struct GpuCtx {
     // stage_group_slots experts: copy_stream fills a group as soon as the kernels that read its previous content are done, the
     // compute stream waits only for the group it needs next.
     static constexpr int STAGE_GROUPS = 6;
+    static constexpr int MIN_WINDOW_STAGE = 129;   // decode windows stage experts from this many slots on: more than one layer can read (8 x 16)
     static constexpr int PROMPT_MIN_T = 32;     // shorter forwards are windows (sync_and_dispatch_moe)
     struct StageGroup {
         cudaEvent_t copied = nullptr;   // on copy_stream: the group's experts have landed
@@ -480,8 +481,8 @@ struct GpuCtx {
     __nv_bfloat16* d_idx_k = nullptr;
     __nv_bfloat16* d_idx_kn = nullptr;
     __nv_bfloat16* d_idx_w = nullptr;
-    // Indexer scratch: per query row the scores of every key plus nc_dsa_topk_cand_bytes.  d_gdp_fused where that is large enough
-    // (a DSA layer runs no GDP mixer), so it costs no VRAM; idx_scratch_bytes / that row size = the query rows scored at once.
+    // Indexer scratch: what the DSA phase leaves of the arena.  Per query row the scores of every key plus nc_dsa_topk_cand_bytes, or
+    // the candidate lists of nc_dsa_indexer_topk_filtered; as many rows at once as fit.
     float*         d_idx_scores = nullptr;
     size_t         idx_scratch_bytes = 0;
     int idx_tile_rows(int max_kv) const {
@@ -829,8 +830,7 @@ struct NcEngine::Impl {
     // (--prefill-experts gpu) and a page-locked arena; MXFP4 experts only.
     int window_stage_keep = 2;
     bool window_stage_ok(const GpuCtx& g, const MoeLayerWeights& m, int T) const {
-        return window_stage_keep >= 0 && T <= GpuCtx::MAPPED_MAX_T && g.d_stage_pool != nullptr &&
-               g.stage_slots > GpuCtx::MAPPED_MAX_T * 16 &&      // more than one layer of a window can read
+        return window_stage_keep >= 0 && T <= GpuCtx::MAPPED_MAX_T && g.d_stage_pool != nullptr && g.stage_slots >= GpuCtx::MIN_WINDOW_STAGE &&
                m.host_registered && !m.is_kquant && m.eb.total() <= g.stage_slot_bytes && !m.expert_to_stage.empty();
     }
 
@@ -859,13 +859,24 @@ struct NcEngine::Impl {
     std::vector<float> tok_emb_f32_tmp;
     // Token embeddings on their way to the GPU: two pinned buffers in turn.  An upload is read whenever its stream gets there, so a buffer
     // is written again only after the event of its last upload (upload_embeddings).
-    struct EmbStage { uint16_t* h = nullptr; cudaEvent_t ev = nullptr; bool pending = false; };
+    struct EmbStage {
+        uint16_t* h = nullptr;
+        std::vector<cudaEvent_t> ev;     // per GPU: the trunk uploads to the first, the MTP head may sit on the last
+        std::vector<uint8_t> pending;
+        void release() {
+            if (h) cudaFreeHost(h);
+            for (cudaEvent_t e : ev) if (e) cudaEventDestroy(e);
+            *this = EmbStage{};
+        }
+    };
     EmbStage emb_stage[2];
     int      emb_cur = 0;
     uint16_t* next_emb_stage() {
         EmbStage& e = emb_stage[emb_cur ^= 1];
-        if (e.pending) cudaEventSynchronize(e.ev);
-        e.pending = false;
+        for (size_t gi = 0; gi < e.ev.size(); ++gi) {
+            if (e.pending[gi]) cudaEventSynchronize(e.ev[gi]);
+            e.pending[gi] = 0;
+        }
         return e.h;
     }
     float*    h_streams_bridge = nullptr;  // pinned
@@ -1180,54 +1191,87 @@ struct NcEngine::Impl {
     int mtp_eff_depth = 3;
     int mtp_cooldown = 0;
 
-    // --mtp-policy cost: the draft depth with the most expected tokens per millisecond. A step with d drafts yields
-    // 1 + a1 + a1 a2 + ... + a1..ad tokens (ak: P(draft k accepted | the drafts before it were)) in its measured wall
-    // time; on the R9700 each extra verify token brings its own expert misses, so deep drafts pay only at high
-    // acceptance. Every depth is measured twice first, then a neighbour of the best is re-measured every 32 steps
-    // (costs drift with the context and the expert cache). In exact arithmetic the depth never changes the output (greedy
-    // and exact speculative sampling verify every draft); in practice the T=1 and verify-window kernels round rows
-    // differently and the sampling RNG draws per step, so with this policy (which follows wall time) two runs can differ
-    // at a near-tie - output comparisons pin --mtp-policy threshold or --mtp-adaptive 0. The state is kept across
-    // requests (step times are a property of the machine; acceptance re-converges in a few dozen steps). Only steps that
-    // return true are measured; one slow step (a KV growth, a cold cache) counts at most twice the running time.
-    struct MtpCostPolicy {
-        static constexpr int D = 6;   // depths 0..5
-        double acc[D] = {0.0, 0.7, 0.7, 0.7, 0.7, 0.7};
-        double ms[D] = {};
-        int n[D] = {};
+    // --mtp-policy cost: how many tokens to draft, decided draft by draft from what the head itself says about each (its softmax
+    // probability, nc_draft_top1_f32).  Drafts are only proposals, so any rule gives the same answers; this one maximizes tokens per
+    // millisecond.  With rate = the tokens per ms of late, a step that verifies m drafts is worth
+    //     stop(m) = 1 + p1 + p1 p2 + .. (m terms) - rate * verify_ms(m),
+    // p_k = how often drafts of that probability were accepted.  After each draft: go on if one more draft is worth more in expectation
+    // than the best stop now; at the end the window takes the best m (weak last drafts are dropped).
+    // In practice the T=1 and verify-window kernels round rows differently and the sampling RNG draws per step, so with this policy (which
+    // follows wall time) two runs can differ at a near-tie - output comparisons pin --mtp-policy threshold or --mtp-adaptive 0.  The
+    // state is kept across requests: step times belong to the machine, acceptance re-converges in a few dozen steps.
+    struct MtpDraftPolicy {
+        static constexpr int D = 6, B = 8;               // up to 5 drafts; probability bins
+        double acc[B] = {0.1, 0.3, 0.47, 0.62, 0.76, 0.87, 0.94, 0.98};   // accepted share per bin, starting at the bins' centres
+        double seen[B] = {1, 1, 1, 1, 1, 1, 1, 1};                        // recent drafts per bin
+        double draft_ms = 0.0;
+        int    n_draft = 0, n_steps = 0;
+        // time of the verify window and the rest of a step against m: a line through the recent steps, so that a window size seldom used
+        // keeps up with the others.  Sums of w, m, m^2, t, m t; the start is a guess of 18 + 3 m ms with the weight of two steps.
+        double sw = 2.0, sm = 3.0, smm = 5.0, st = 45.0, smt = 69.0;
+        double tokens = 0.0, ms = 0.0;                                    // recent output and time
         int64_t steps = 0;
-        int choose(int max_d) {
+        int    forced = -1;                                               // this step's depth when it only serves the measurements
+
+        static int bin(float p) {
+            static constexpr float edge[B - 1] = {0.2f, 0.4f, 0.55f, 0.7f, 0.82f, 0.92f, 0.97f};
+            int b = 0;
+            while (b < B - 1 && p >= edge[b]) ++b;
+            return b;
+        }
+        double rate() const { return ms > 0.0 ? tokens / ms : 0.0; }
+        double verify_ms(int m) const {
+            const double var = sw * smm - sm * sm, slope = var > 1e-3 * sw * sw ? std::max(0.0, (sw * smt - sm * st) / var) : 3.0;
+            return st / sw + slope * (m - sm / sw);
+        }
+        double chain(const std::vector<float>& conf, int m) const { double p = 1.0; for (int k = 0; k < m; ++k) p *= acc[bin(conf[(size_t)k])]; return p; }
+        double stop(const std::vector<float>& conf, int m) const {
+            double e = 1.0, p = 1.0;
+            for (int k = 0; k < m; ++k) { p *= acc[bin(conf[(size_t)k])]; e += p; }
+            return e - rate() * verify_ms(m);
+        }
+        int best(const std::vector<float>& conf) const {
+            int m = 0;
+            for (int k = 1; k <= (int)conf.size(); ++k) if (stop(conf, k) > stop(conf, m)) m = k;
+            return m;
+        }
+        void begin(int max_d) {
             max_d = std::min(max_d, D - 1);
-            ++steps;
-            for (int d = 0; d <= max_d; ++d) if (n[d] < 2) return d;
-            int best = 0;
-            double best_r = -1.0;
-            for (int d = 0; d <= max_d; ++d) {
-                double e = 1.0, p = 1.0;
-                for (int k = 1; k <= d; ++k) { p *= acc[k]; e += p; }
-                const double r = e / std::max(ms[d], 1e-3);
-                if (r > best_r) { best_r = r; best = d; }
-            }
-            if (steps % 32 == 0) {
-                const int nb = ((steps / 32) & 1) ? best + 1 : best - 1;
-                if (nb >= 0 && nb <= max_d) return nb;
-            }
-            // At depth 0 nothing updates acc[1]: a few early rejections used to park the policy there for a whole answer
-            // (one probe in 64 steps, +0.1 per success). Probe one draft every 8 steps instead (~1 cheap draft per 8 tokens).
-            if (best == 0 && max_d >= 1 && steps % 8 == 0) return 1;
-            return best;
+            // every depth once, twice over; later, where drafting does not pay nothing would show that it does again: one draft every 8 steps
+            forced = n_steps < 2 * (max_d + 1) ? n_steps % (max_d + 1) : (++steps % 8 == 0 ? -2 : -1);
         }
-        void observe(int d, double wall_ms, int accepted) {
-            if (d < 0 || d >= D) return;
-            if (n[d] >= 2) wall_ms = std::min(wall_ms, 2.0 * ms[d]);   // an outlier must not park the policy for long
-            ms[d] = (n[d] == 0) ? wall_ms : (n[d] == 1 ? 0.5 * (ms[d] + wall_ms) : 0.9 * ms[d] + 0.1 * wall_ms);
-            ++n[d];
-            for (int k = 1; k <= d; ++k) {
-                acc[k] = 0.9 * acc[k] + 0.1 * ((k <= accepted) ? 1.0 : 0.0);
-                if (k > accepted) break;   // the drafts after the first rejected one were not tested
-            }
+        bool more(const std::vector<float>& conf, int max_d) const {
+            const int i = (int)conf.size();
+            if (i >= std::min(max_d, D - 1)) return false;
+            if (forced >= 0) return i < forced;
+            if (forced == -2 && i == 0) return true;
+            const double now = stop(conf, best(conf)), p = chain(conf, i), here = stop(conf, i) + rate() * (verify_ms(i) - verify_ms(i + 1));
+            double all = 0.0, next = 0.0;
+            for (int b = 0; b < B; ++b) { all += seen[b]; next += seen[b] * std::max(now, here + p * acc[b]); }
+            return next / all - rate() * draft_ms > now;
         }
-    } mtp_cost;
+        int keep(const std::vector<float>& conf) const { return forced >= 0 ? (int)conf.size() : forced == -2 ? std::max(1, best(conf)) : best(conf); }
+        static void average(double& x, int& n, double v) {                // the first two plainly, later ones slowly; an outlier counts at most double
+            if (n >= 2) v = std::min(v, 2.0 * x);
+            x = n == 0 ? v : n == 1 ? 0.5 * (x + v) : 0.9 * x + 0.1 * v;
+            ++n;
+        }
+        // conf: every draft made; the first `kept` were verified, `accepted` of them taken
+        void observe(const std::vector<float>& conf, int kept, int accepted, double drafts_ms, double rest_ms) {
+            if (kept < 0 || kept >= D) return;
+            if (!conf.empty()) average(draft_ms, n_draft, drafts_ms / (double)conf.size());
+            if (n_steps++ >= 4) rest_ms = std::min(rest_ms, 2.0 * verify_ms(kept));
+            for (double* x : {&sw, &sm, &smm, &st, &smt}) *x *= 0.97;
+            sw += 1.0; sm += kept; smm += (double)kept * kept; st += rest_ms; smt += kept * rest_ms;
+            for (int k = 0; k < kept && k <= accepted; ++k) {             // the drafts after the first rejected one were not tested
+                const int b = bin(conf[(size_t)k]);
+                acc[b] += 0.05 * ((k < accepted ? 1.0 : 0.0) - acc[b]);
+            }
+            for (float p : conf) { for (double& x : seen) x *= 0.99; seen[bin(p)] += 1.0; }
+            tokens = 0.98 * tokens + 1.0 + accepted;
+            ms = 0.98 * ms + drafts_ms + rest_ms;
+        }
+    } mtp_policy;
 
     void sync_suffix_and_append(const std::vector<int>& committed, int pending_token) {
         if (!suffix_drafter) return;
@@ -1274,6 +1318,8 @@ struct NcEngine::Impl {
         }
     }
 
+    std::string pass_blocker;   // set while loading: why prompt passes (run_prompt_blocks) cannot be used with these experts
+
     // Reusable prefill expert buckets (zero per-layer heap allocs!)
     PeerCtx peer;
     bool peer_direct_signal = false;
@@ -1285,7 +1331,7 @@ struct NcEngine::Impl {
     std::unique_ptr<CpuMxfp4Pool> cpu_pool;
 
     ~Impl() {
-        for (EmbStage& e : emb_stage) { if (e.h) cudaFreeHost(e.h); if (e.ev) cudaEventDestroy(e.ev); }
+        for (EmbStage& e : emb_stage) e.release();
         if (h_streams_bridge) cudaFreeHost(h_streams_bridge);
     }
 
@@ -1297,6 +1343,14 @@ struct NcEngine::Impl {
         cudaMemcpy(buf.data(), d_ptr, n * sizeof(float), cudaMemcpyDeviceToHost);
         std::ofstream ofs(path, std::ios::binary);
         ofs.write(reinterpret_cast<const char*>(buf.data()), (std::streamsize)(n * sizeof(float)));
+    }
+
+    // --dump-taps: the residual streams after the first blocks and the last one
+    void dump_block_streams(int gpu_slot, const float* d_streams, size_t n, int b, const std::string& dir) {
+        if (b > 5 && b != (int)blocks.size() - 1) return;
+        char name[32];
+        std::snprintf(name, sizeof(name), "/block_%02d_streams.bin", b);
+        dump_f32_device(gpu_slot, d_streams, n, dir + name);
     }
 
     void dump_bf16_as_f32_device(int gpu_slot, const __nv_bfloat16* d_ptr, size_t n, const std::string& path) {
@@ -1955,12 +2009,8 @@ struct NcEngine::Impl {
             cudaSetDevice(g.dev_id);
         }
         m.expert_to_stage.assign((size_t)E, -1);
-        m.tiled_ok = scales_ok;
-        if (g.d_latent_fixed != nullptr && !m.tiled_ok) {
-            err = "the experts' MX scales of " + m.ckpt_prefix + " are outside 2^-125 .. 1 (or not all experts are MXFP4), which the "
-                  "tiled prompt kernels need: start with NC_MOE_KERNEL=old";
-            return false;
-        }
+        if (!scales_ok && &m != &mtp.moe && pass_blocker.empty())
+            pass_blocker = m.ckpt_prefix + " has experts that are not MXFP4 with scales of 2^-125 .. 1";
         return true;
     }
 
@@ -2309,6 +2359,7 @@ struct NcEngine::Impl {
         }
 
         m.slices.assign((size_t)E, HostExpertSlice{});
+        m.expert_to_stage.assign((size_t)E, -1);
         for (int e = 0; e < E; ++e) {
             m.slices[(size_t)e].fmt = m.is_kquant ? ExpertFmt::KQUANT : ExpertFmt::MXFP4;
             m.slices[(size_t)e].nbytes = m.eb.total();
@@ -2570,17 +2621,22 @@ struct NcEngine::Impl {
             linear(g, g.d_idx_qin, d.idx_wq_b, g.d_idx_q, T, idxq_q8);
             prof3(NcTag::DsaIdxQ, (d.fused_in_mode == 0 ? nc_prof_weight_bytes(d.idx_w_proj) : 0u) + nc_prof_weight_bytes(d.idx_wq_b));
             const int idx_q_stride = cfg.dsa_n_heads * cfg.dsa_head_dim;
-            const int tile = g.idx_tile_rows(pos_start + T);
-            void* cand = g.d_idx_scores + (size_t)std::min(tile, T) * (size_t)(pos_start + T);
-            for (int t0 = 0; t0 < T; t0 += tile) {
-                const int tc = std::min(tile, T - t0);
-                nc_dsa_indexer_topk(g.d_idx_q + (size_t)t0 * idx_q_stride,
-                                    p_iw + (size_t)t0 * idx_w_dim,
-                                    c.idx_k_cache,
-                                    g.d_idx_scores,
-                                    g.d_idx_topk + (size_t)t0 * cfg.dsa_topk,
-                                    pos_start + t0, tc, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk,
-                                    g.stream, g.d_idx_topk_scratch, g.sm_version >= 80, -1, cand);
+            if (nc_dsa_filter_applies(pos_start, T, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk)) {
+                nc_dsa_indexer_topk_filtered(g.d_idx_q, p_iw, c.idx_k_cache, g.d_idx_topk, pos_start, T, cfg.dsa_topk, g.d_idx_scores, g.idx_scratch_bytes,
+                                             g.stream);
+            } else {
+                const int tile = g.idx_tile_rows(pos_start + T);
+                void* cand = g.d_idx_scores + (size_t)std::min(tile, T) * (size_t)(pos_start + T);
+                for (int t0 = 0; t0 < T; t0 += tile) {
+                    const int tc = std::min(tile, T - t0);
+                    nc_dsa_indexer_topk(g.d_idx_q + (size_t)t0 * idx_q_stride,
+                                        p_iw + (size_t)t0 * idx_w_dim,
+                                        c.idx_k_cache,
+                                        g.d_idx_scores,
+                                        g.d_idx_topk + (size_t)t0 * cfg.dsa_topk,
+                                        pos_start + t0, tc, cfg.dsa_n_heads, cfg.dsa_head_dim, cfg.dsa_topk,
+                                        g.stream, g.d_idx_topk_scratch, g.sm_version >= 80, -1, cand);
+                }
             }
             sparse_ptr = g.d_idx_topk;
             prof3(NcTag::DsaIndexer);
@@ -3120,7 +3176,7 @@ struct NcEngine::Impl {
             plan.n_peer_tasks = pcnt;
             // Window staging: misses beyond the first window_stage_keep are copied over PCIe into the staging slots and run by
             // the GPU experts kernel (a second task packet) instead of the CPU, so a layer's CPU job stays short enough to hide
-            // behind the GPU's own work. One MoE layer at a time uses the slots, as in prefill (GpuCtx::d_stage_pool).
+            // behind the GPU's own work. The slots keep their experts for later windows (GpuCtx::stage_tags).
             bool stage_mx = true;
             for (size_t i = (size_t)std::max(0, window_stage_keep); i < plan.cpu_groups.size(); ++i) {
                 if (plan.cpu_groups[i].fmt != ExpertFmt::MXFP4) stage_mx = false;
@@ -3130,9 +3186,7 @@ struct NcEngine::Impl {
                 g.task_pkt_cur = (spkt + 1) % GpuCtx::TASK_PKT_RING;
                 GpuTaskPacket* hs = g.h_task_pkt + spkt;
                 int ns = 0;
-                // no more than the staging area holds (--prefill-stage-slots can be below K); the rest stays on the CPU
-                const size_t keep = (size_t)window_stage_keep;
-                const size_t n_stage = std::min(plan.cpu_groups.size() - keep, (size_t)g.stage_slots);
+                const size_t keep = (size_t)window_stage_keep, n_stage = plan.cpu_groups.size() - keep;   // at most K: MIN_WINDOW_STAGE slots hold them
                 for (size_t i = keep; i < keep + n_stage; ++i) {
                     const CpuExpertGroup& cg = plan.cpu_groups[i];
                     uint8_t* base = g.stage_base(g.take_stage_slot(m, plan.cpu_group_expert[i]));
@@ -3609,37 +3663,6 @@ struct NcEngine::Impl {
         }
     }
 
-    // Decode windows: a promotion queued right after its layer keeps the link busy (~0.4-0.7 ms: victim out, candidate in) while the next
-    // layers wait for their own staged experts behind it on copy_stream.  The trunk's block loop therefore only notes them
-    // (defer_promotions), and flush_promotions queues them after the last layer, when the link is idle until the next forward's first
-    // MoE layer.  At most promo_per_forward, the most used candidates' layers first; the rest stay candidates.
-    struct PendingPromotion { MoeLayerWeights* m; std::vector<int> cands; int T; uint64_t pre_chunk_lru; uint32_t hits; };
-    std::vector<PendingPromotion> pending_promotions;
-    bool defer_promotions = false;
-    int  promo_per_forward = 12;
-    void flush_promotions(GpuCtx& g, NcStats& stats) {
-        defer_promotions = false;
-        const size_t keep = std::min(pending_promotions.size(), (size_t)std::max(0, promo_per_forward));
-        if (keep < pending_promotions.size()) {
-            std::vector<uint32_t> h;
-            for (const auto& p : pending_promotions) h.push_back(p.hits);
-            std::nth_element(h.begin(), h.begin() + (std::ptrdiff_t)keep, h.end(), std::greater<>());
-            const uint32_t cut = h[keep];   // keep the layers above the cut, then those at it in layer order
-            size_t above = 0;
-            for (const auto& p : pending_promotions) above += p.hits > cut;
-            size_t at_cut = keep - above;
-            std::vector<PendingPromotion> kept;
-            for (auto& p : pending_promotions) {
-                if (p.hits > cut) kept.push_back(std::move(p));
-                else if (p.hits == cut && at_cut > 0) { --at_cut; kept.push_back(std::move(p)); }
-            }
-            pending_promotions.swap(kept);
-        }
-        for (const auto& p : pending_promotions)
-            if (can_promote(*p.m, p.cands)) launch_promotions(g, *p.m, p.cands, p.T, p.pre_chunk_lru, stats);
-        pending_promotions.clear();
-    }
-
     // Phase 3: run GPU routed experts, merge CPU cold experts, latent RMSNorm -> up_proj, async LRU promotion
     void finish_moe_routed(GpuCtx& g, MoeLayerWeights& m, const NcConfig& cfg,
                            __nv_bfloat16* routed_out, int T,
@@ -3786,11 +3809,7 @@ struct NcEngine::Impl {
             submit_queued(g);   // the tail runs on the GPU while the host copies the promotion or queues on
         }
         const int64_t t_promo0 = tr ? NcProfiler::now() : 0;
-        if (promote && defer_promotions) {
-            pending_promotions.push_back({&m, plan.promote_candidates, T, plan.pre_chunk_lru, m.expert_hits[(size_t)plan.promote_candidates[0]]});
-        } else if (promote) {
-            launch_promotions(g, m, plan.promote_candidates, T, plan.pre_chunk_lru, stats);
-        }
+        if (promote) launch_promotions(g, m, plan.promote_candidates, T, plan.pre_chunk_lru, stats);
         if (tr && stats.lru_promotions != plan.st_promos0) prof.span(NcSpan::Promote, t_promo0, NcProfiler::now());
         if (prof.on()) {
             int cpu_toks = 0;
@@ -3900,8 +3919,8 @@ struct NcEngine::Impl {
     // The experts of a whole pass: waits for the chunks' router outputs, plans, queues the cached experts, then group after group the
     // staged ones (early groups first, then what the early choice missed), and starts the next MoE layer's early copies.
     // Leaves the token sums in d_latent_fixed.  promote: the experts to move into VRAM after this layer.
-    void run_prompt_experts(GpuCtx& g, PromptLayer& pl, PromptLayer* next, const NcConfig& cfg, const std::vector<PromptRange>& subs, int n_tok,
-                            int promote_thresh, NcStats& stats, std::vector<int>& promote) {
+    bool run_prompt_experts(GpuCtx& g, PromptLayer& pl, PromptLayer* next, const NcConfig& cfg, const std::vector<PromptRange>& subs, int n_tok,
+                            int promote_thresh, NcStats& stats, std::vector<int>& promote, std::string& err) {
         MoeLayerWeights& m = *pl.m;
         const int L = cfg.expert_latent_dim, I = cfg.expert_hidden_dim, E = cfg.num_experts, K = cfg.num_experts_per_tok;
         const bool tr = prof.tracing();
@@ -3911,7 +3930,8 @@ struct NcEngine::Impl {
         for (auto& b : prompt_buckets) b.clear();
         for (size_t s = 0; s < subs.size(); ++s) {
             const int64_t t0 = tr ? NcProfiler::now() : 0;
-            cudaEventSynchronize(g.ev_router_sub[s]);
+            const cudaError_t e_router = cudaEventSynchronize(g.ev_router_sub[s]);
+            if (e_router != cudaSuccess) { err = std::string("prompt pass: the GPU failed before the router's output: ") + cudaGetErrorString(e_router); return false; }
             const int64_t t1 = tr ? NcProfiler::now() : 0;
             if (tr) prof.span(NcSpan::RouterWait, t0, t1);
             const int n = subs[s].n * K;
@@ -4042,11 +4062,12 @@ struct NcEngine::Impl {
             prof.moe_layer(n_tok, (int)(stats.total_expert_lookups - look0), (int)(stats.vram_expert_hits - hits0), (int)(stats.cpu_expert_misses - miss0),
                            0, 0, tok, grp, n_staged, can_promote(m, promote) ? (int)promote.size() : 0);
         }
+        return true;
     }
 
-    // All blocks for the n_tok tokens whose embeddings are in d_streams (chunks subs, first position pos0).
-    void run_prompt_blocks(GpuCtx& g, const NcConfig& cfg, const std::vector<PromptRange>& subs, int n_tok, int pos0, const NcEngineOpts& opts,
-                           NcStats& stats) {
+    // All blocks for the n_tok tokens whose embeddings are in d_streams (chunks subs, first position pos0).  dump_dir: --dump-taps, or empty.
+    bool run_prompt_blocks(GpuCtx& g, const NcConfig& cfg, const std::vector<PromptRange>& subs, int n_tok, int pos0, const NcEngineOpts& opts,
+                           NcStats& stats, const std::string& dump_dir, std::string& err) {
         const int H = cfg.dim, R = cfg.num_residuals, L = cfg.expert_latent_dim;
         const float mf = cfg.wide_max_forget;
         std::vector<PromptLayer> layers;
@@ -4059,7 +4080,7 @@ struct NcEngine::Impl {
         }
         g.clear_stage_cache();
         for (GpuCtx::StageGroup& sg : g.stage_ring) {
-            if (!sg.filled) continue;   // a pass that ended with an error left copies nobody reads
+            if (!sg.filled) continue;   // a pass that ended with an error left copies nobody will read
             cudaStreamSynchronize(g.copy_stream);
             sg.filled = false;
         }
@@ -4117,7 +4138,7 @@ struct NcEngine::Impl {
                 const bool shared_first = subs.size() == 1;
                 if (shared_first) ffn_shared(g.d_streams, subs[0].n);
                 PromptLayer& pl = layers[li++];
-                run_prompt_experts(g, pl, li < layers.size() ? &layers[li] : nullptr, cfg, subs, n_tok, opts.promote_thresh, stats, promote);
+                if (!run_prompt_experts(g, pl, li < layers.size() ? &layers[li] : nullptr, cfg, subs, n_tok, opts.promote_thresh, stats, promote, err)) return false;
                 for (const PromptRange r : subs) {
                     float* streams = g.d_streams + (size_t)r.off * R * H;
                     nc_moe_accum_to_f32(g.d_latent_fixed + (size_t)r.off * L, g.d_latent_accum, (int64_t)r.n * L, g.stream);
@@ -4134,7 +4155,9 @@ struct NcEngine::Impl {
                 if (can_promote(bw.moe, promote)) launch_promotions(g, bw.moe, promote, n_tok, lru0, stats);
             }
             prof1(NcTag::Block);
+            if (!dump_dir.empty()) dump_block_streams(0, g.d_streams, (size_t)n_tok * R * H, b, dump_dir);
         }
+        return true;
     }
 
     // Batched MTP forward (T=1 for drafting/boundary, a chunk for the prefill's KV catch-up).  out_h null: nobody reads the block's
@@ -4210,7 +4233,7 @@ struct NcEngine::Impl {
     int mtp_prof_block() const { return (int)blocks.size(); }
 
     // T token embeddings (bf16) from row `from` of the current staging buffer -> g.d_emb_in.  GpuCtx::mapped: through mapped memory for
-    // T <= MAPPED_MAX_T, MAP_EMB_RING regions in turn: at most two uploads are ever queued without a router word or a closing sync
+    // T <= MAPPED_MAX_T, MAP_EMB_RING regions in turn: at most three uploads are ever queued without a router word or a closing sync
     // after them (an MTP catch-up, then the next forward), so a region's last copy kernel has run when it is written again.
     void upload_embeddings(GpuCtx& g, int T, int H, int from = 0) {
         const size_t bytes = (size_t)T * H * sizeof(uint16_t);
@@ -4225,8 +4248,9 @@ struct NcEngine::Impl {
             nc_copy_segments(cs, g.stream);
         } else {
             cudaMemcpyAsync(g.d_emb_in, src, bytes, cudaMemcpyHostToDevice, g.stream);
-            cudaEventRecord(e.ev, g.stream);
-            e.pending = true;
+            const size_t gi = (size_t)(&g - gpus.data());
+            cudaEventRecord(e.ev[gi], g.stream);
+            e.pending[gi] = 1;
         }
     }
 
@@ -4328,11 +4352,7 @@ void NcEngine::unload() {
     impl_->mtp = MtpWeights{};
     impl_->tok_emb_raw.reset();
     impl_->tok_emb_f32_tmp.clear();
-    for (Impl::EmbStage& e : impl_->emb_stage) {
-        if (e.h) cudaFreeHost(e.h);
-        if (e.ev) cudaEventDestroy(e.ev);
-        e = Impl::EmbStage{};
-    }
+    for (Impl::EmbStage& e : impl_->emb_stage) e.release();
     if (impl_->h_streams_bridge) { cudaFreeHost(impl_->h_streams_bridge); impl_->h_streams_bridge = nullptr; }
     impl_->cpu_pool.reset();
     impl_->st.close();
@@ -4436,6 +4456,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     impl_->fp8_linear_count = 0;
     impl_->pack_dense_fp8 = opts.dense_fp8;
     impl_->dense_fp8_packed = impl_->dense_fp8_kept = 0;
+    impl_->dense_p12_packed = impl_->dense_p12_kept = 0;
+    impl_->dense_p12_saved_b = 0;
+    impl_->pass_blocker.clear();
     impl_->dense_fp8_saved_b = 0;
     impl_->kquant_linear_count = 0;
     impl_->kquant_expert_count = 0;
@@ -4616,9 +4639,16 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     const int I = cfg_.expert_hidden_dim;
     const int K = cfg_.num_experts_per_tok;
 
+    const int pass_chunks = std::max(1, std::min(opts.prompt_super, (opts.max_ctx + Tmax - 1) / Tmax));   // chunks of a prompt pass
     for (Impl::EmbStage& e : impl_->emb_stage) {
-        NC_CUDA_CHECK(cudaMallocHost(&e.h, (size_t)Tmax * std::max(1, opts.prompt_super) * H * sizeof(uint16_t)));
-        NC_CUDA_CHECK(cudaEventCreateWithFlags(&e.ev, cudaEventDisableTiming));
+        NC_CUDA_CHECK(cudaMallocHost(&e.h, (size_t)Tmax * pass_chunks * H * sizeof(uint16_t)));
+        for (auto& g : impl_->gpus) {
+            NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+            cudaEvent_t ev = nullptr;
+            NC_CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+            e.ev.push_back(ev);
+            e.pending.push_back(0);
+        }
     }
     NC_CUDA_CHECK(cudaMallocHost(&impl_->h_streams_bridge, (size_t)Tmax * R * H * sizeof(float)));
 
@@ -4634,9 +4664,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         const bool tiled = Tmax >= GpuCtx::PROMPT_MIN_T && n_gpus == 1 && opts.peer_device < 0 && !impl_->is_gguf &&
                            opts.prefill_experts_gpu && opts.prefill_stage_slots != 0 && nc_moe_tiled_supported(L, I);
         g.moe_scratch_tasks = tiled ? (int)std::max<size_t>((max_tasks * 5 / 8) & ~size_t(15), std::min<size_t>(max_tasks, 32u * K)) : (int)max_tasks;
-        g.super_tokens = tiled ? Tmax * std::max(1, opts.prompt_super) : 0;
+        g.super_tokens = tiled ? Tmax * pass_chunks : 0;
         const size_t pass_tokens = tiled ? (size_t)g.super_tokens : (size_t)Tmax;   // buffers that live across a layer of a pass
-        // task lists: up to 15 unused entries after each of at most tasks / 64 + num_experts groups
+        // task lists: a pass has at most tasks / 64 + num_experts groups, with up to 15 unused entries after each
+        const size_t max_groups = std::max((size_t)Tmax * K, tiled ? pass_tokens * K / 64 + (size_t)cfg_.num_experts : 0);
         const size_t max_task_list = pass_tokens * K + (tiled ? 15 * (pass_tokens * K / 64 + (size_t)cfg_.num_experts) : 0);
 
         if (!(g.d_streams       = g.dev_alloc<float>(pass_tokens * R * H, err))) return false;
@@ -4730,7 +4761,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_s2_ptrs  = g.dev_alloc<const uint8_t*>((size_t)Tmax * K, err))) return false;
         if (!(g.d_task_tok = g.dev_alloc<int32_t>(max_task_list, err))) return false;
         if (!(g.d_task_wt  = g.dev_alloc<float>(max_task_list, err))) return false;
-        if (!(g.d_groups   = g.dev_alloc<GpuExpertGroup>((size_t)Tmax * K + 1, err))) return false;
+        if (!(g.d_groups   = g.dev_alloc<GpuExpertGroup>(max_groups + 1, err))) return false;
         if (impl_->is_gguf) {
             const int max_act_k = std::max({2 * H, cfg_.hidden_dim, I, cfg_.n_heads * cfg_.head_dim, cfg_.gdp_o_dim()});
             if (!(g.d_act_q8       = g.dev_alloc<uint8_t>((size_t)6 * nc_act_img_col_bytes(max_act_k), err))) return false;
@@ -4749,10 +4780,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         NC_CUDA_CHECK(cudaMallocHost(&g.h_s2_ptrs, (size_t)Tmax * K * sizeof(void*)));
         NC_CUDA_CHECK(cudaMallocHost(&g.h_task_tok, max_task_list * sizeof(int32_t)));
         NC_CUDA_CHECK(cudaMallocHost(&g.h_task_wt, max_task_list * sizeof(float)));
-        NC_CUDA_CHECK(cudaMallocHost(&g.h_groups, (size_t)Tmax * K * sizeof(GpuExpertGroup)));
+        NC_CUDA_CHECK(cudaMallocHost(&g.h_groups, max_groups * sizeof(GpuExpertGroup)));
         if (tiled) {
             auto up16 = [](size_t b) { return (b + 15u) & ~size_t(15); };
-            g.pass_tok_at = up16((size_t)Tmax * K * sizeof(GpuExpertGroup));
+            g.pass_tok_at = up16(max_groups * sizeof(GpuExpertGroup));
             g.pass_wt_at = g.pass_tok_at + up16(max_task_list * sizeof(int32_t));
             g.pass_router_at = g.pass_wt_at + up16(max_task_list * sizeof(float));
             const size_t router_b = pass_tokens * K * (sizeof(int32_t) + sizeof(float));
@@ -4932,7 +4963,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(gl.d_saved_last_h = gl.dev_alloc<__nv_bfloat16>(H, err))) return false;
         if (!(gl.d_logits       = gl.dev_alloc<float>((size_t)6 * cfg_.vocab_size, err))) return false;
         if (!(gl.d_argmax_id    = gl.dev_alloc<int32_t>(64, err))) return false;
-        if (!(gl.d_argmax_val   = gl.dev_alloc<float>(64, err))) return false;
+        if (!(gl.d_argmax_val   = gl.dev_alloc<float>(96, err))) return false;
         if (!(gl.d_cand_cnt     = gl.dev_alloc<int32_t>(1, err))) return false;
         if (!(gl.d_cand_val     = gl.dev_alloc<float>(1024, err))) return false;
         if (!(gl.d_cand_id      = gl.dev_alloc<int32_t>(1024 + 64, err))) return false;
@@ -5206,11 +5237,6 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             const size_t stage_b = (size_t)stage_slots * stage_slot_b;
             if (stage_slots > 0 && avail_b > 2 * stage_b) avail_b -= stage_b;
             else stage_slots = 0;
-            if (g.super_tokens > 0 && stage_slots < GpuCtx::STAGE_GROUPS) {
-                err = "prompt passes stream experts through a staging area of at least " + std::to_string(GpuCtx::STAGE_GROUPS) + " slots and " +
-                      std::to_string(stage_slots) + " fit: lower --ctx, raise --prefill-stage-slots, or start with NC_MOE_KERNEL=old";
-                return false;
-            }
         }
         const int slots_per_layer = slots_for(0);
         if (opts.elastic && !gpu_moes.empty() && slots_per_layer > 0) {
@@ -5256,6 +5282,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 g.stage_slots = stage_slots;
                 g.stage_slot_bytes = stage_slot_b;
                 g.stage_group_slots = stage_slots / GpuCtx::STAGE_GROUPS;
+                if (const char* f = std::getenv("NC_STAGE_CACHE")) g.stage_cache_on = f[0] != '0';
+                if (opts.window_stage_keep >= 0 && stage_slots < GpuCtx::MIN_WINDOW_STAGE && !opts.quiet)
+                    std::fprintf(stderr, "[nc] The staging area (%d slots) is too small for decode windows (%d): their missing experts run on the CPU\n",
+                                 stage_slots, GpuCtx::MIN_WINDOW_STAGE);
                 g.stage_tags.assign((size_t)stage_slots, GpuCtx::StageTag{});
                 g.stage_stamp.assign((size_t)stage_slots, 0);
                 g.stage_clock = 0;
@@ -5263,6 +5293,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_stage, cudaEventDisableTiming));
             }
         }
+        if (g.super_tokens > 0 && g.stage_group_slots == 0)
+            impl_->pass_blocker = "the staging area has room for " + std::to_string(g.stage_slots) + " experts, fewer than its " +
+                                  std::to_string(GpuCtx::STAGE_GROUPS) + " groups";
         placement_.vram_slots_per_moe[(size_t)gi] = slots_per_layer;
         for (auto& pr : gpu_moes) {
             MoeLayerWeights* mp = pr.first;
@@ -5324,6 +5357,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (impl_->check_host_experts) {
             std::fprintf(stderr, "[nc] NC_CHECK_HOST_EXPERTS=1: every promotion is compared with the checkpoint (slow)\n");
         }
+    }
+    for (auto& g : impl_->gpus) {
+        if (g.super_tokens == 0 || impl_->pass_blocker.empty()) continue;
+        // chunk by chunk instead; the per-task scratch, sized for passes, bounds the chunk
+        g.super_tokens = 0;
+        opts_.max_chunk = std::min(opts_.max_chunk, g.moe_scratch_tasks / K);
+        std::fprintf(stderr, "[nc] warning: no prompt passes, prompts run slower in chunks of %d tokens: %s\n", opts_.max_chunk, impl_->pass_blocker.c_str());
     }
     placement_.total_vram_experts = total_vram_exp;
     placement_.total_peer_experts = total_peer_exp;
@@ -5488,8 +5528,6 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             g.mapped = true;
             NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_submit, cudaEventDisableTiming));
             g.map_flush = 1u | 2u | 8u | 16u;   // measured best on the R9700 (plain decode 42.4 -> 45.1 tok/s vs none)
-            if (const char* f = std::getenv("NC_STAGE_CACHE")) g.stage_cache_on = f[0] != '0';
-            if (const char* f = std::getenv("NC_PROMO_PER_FORWARD")) impl_->promo_per_forward = std::atoi(f);   // 0: right after each layer
             if (const char* f = std::getenv("NC_MAP_FLUSH")) g.map_flush = (unsigned int)std::strtoul(f, nullptr, 0) & 31u;
             if (const char* f = std::getenv("NC_MAP_PARTS")) g.map_parts = (unsigned int)std::strtoul(f, nullptr, 0) & 31u;
             if (std::getenv("NC_MAP_FLUSH") || std::getenv("NC_MAP_PARTS")) {
@@ -5948,9 +5986,8 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
             impl_->dump_bf16_as_f32_device(0, g0.d_emb_in, (size_t)subs.back().n * H, opts_.dump_taps_dir + "/embed.bin");
         }
 
-        impl_->pending_promotions.clear();
-        impl_->defer_promotions = n_gpus == 1 && chunk <= GpuCtx::MAPPED_MAX_T && impl_->promo_per_forward > 0;
-        if (pass) impl_->run_prompt_blocks(g0, cfg_, subs, chunk, cur_pos_, opts_, stats_);
+        const std::string dump_dir = (do_dump && done == 0) ? opts_.dump_taps_dir : std::string();
+        if (pass && !impl_->run_prompt_blocks(g0, cfg_, subs, chunk, cur_pos_, opts_, stats_, dump_dir, err)) return false;
         for (int gi = 0; gi < n_gpus && !pass; ++gi) {
             auto& g = impl_->gpus[(size_t)gi];
             NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
@@ -6050,15 +6087,9 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                 }
                 impl_->prof1(NcTag::Block);
 
-                if (do_dump && done == 0 && (b <= 5 || b == cfg_.num_blocks() - 1)) {
-                    char fn[256];
-                    std::snprintf(fn, sizeof(fn), "%s/block_%02d_streams.bin", opts_.dump_taps_dir.c_str(), b);
-                    impl_->dump_f32_device(gi, g.d_streams, (size_t)chunk * R * H, fn);
-                }
+                if (!dump_dir.empty()) impl_->dump_block_streams(gi, g.d_streams, (size_t)chunk * R * H, b, dump_dir);
             }
         }
-
-        if (impl_->defer_promotions) impl_->flush_promotions(g0, stats_);
 
         const bool had_prev = (cur_pos_ > 0);
         cur_pos_ += chunk;
@@ -6144,6 +6175,15 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
     return true;
 }
 
+bool NcEngine::wait_idle(std::string& err) {
+    for (auto& g : impl_->gpus) {
+        NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
+        const cudaError_t e = cudaStreamSynchronize(g.stream);
+        if (e != cudaSuccess) { err = std::string("the GPU failed: ") + cudaGetErrorString(e); return false; }
+    }
+    return true;
+}
+
 bool NcEngine::step_mtp_greedy(int last_token, int depth, std::vector<int>& out_tokens, std::string& err) {
     return step_mtp_impl(last_token, depth, nullptr, nullptr, out_tokens, err);
 }
@@ -6172,18 +6212,22 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     if (opts_.max_chunk > 1) depth = std::min(depth, opts_.max_chunk - 1);
     int req_depth = depth;
     const bool cost_policy = opts_.mtp_adaptive && impl_->mtp_cost_on && impl_->mtp.loaded && depth > 1;
-    // the step's wall time and outcome feed the cost policy when the step succeeded (not for suffix-lookup drafts)
+    // the step's times and outcome feed the policy when the step succeeded (not for suffix-lookup drafts)
     bool cost_done = false;
+    std::vector<float> conf;                                    // the probability of every draft made
+    auto t_verify = std::chrono::steady_clock::now();           // the end of the drafts
     struct CostScope {
-        Impl::MtpCostPolicy& pol; const bool on; const int& drafts; const int& accepted; const bool& lookup; const bool& done;
+        Impl::MtpDraftPolicy& pol; const bool on; const int& drafts; const int& accepted; const bool& lookup; const bool& done;
+        const std::vector<float>& conf; const std::chrono::steady_clock::time_point& t_verify;
         const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~CostScope() {
             if (!on || lookup || !done) return;
-            pol.observe(drafts, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), accepted);
+            using ms = std::chrono::duration<double, std::milli>;
+            pol.observe(conf, drafts, accepted, ms(t_verify - t0).count(), ms(std::chrono::steady_clock::now() - t_verify).count());
         }
-    } cost_scope{impl_->mtp_cost, cost_policy, prof_drafts, prof_accepted, prof_lookup, cost_done};
+    } cost_scope{impl_->mtp_policy, cost_policy, prof_drafts, prof_accepted, prof_lookup, cost_done, conf, t_verify};
     if (cost_policy) {
-        req_depth = impl_->mtp_cost.choose(depth);
+        impl_->mtp_policy.begin(depth);
     } else if (opts_.mtp_adaptive && impl_->mtp.loaded && depth > 1) {
         req_depth = std::clamp(impl_->mtp_eff_depth, 0, depth);
         if (req_depth == 0) {
@@ -6232,28 +6276,18 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
     }
 
     if (!used_lookup) {
-        if (!impl_->mtp.loaded || req_depth <= 0) {
-            int nxt = 0;
-            if (sp) {
-                std::vector<float> lg;
-                if (!forward_tokens(&last_token, 1, true, &lg, nullptr, err)) return false;
-                nxt = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
-            } else if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) {
-                return false;
-            }
-            out_tokens.push_back(nxt);
-            cost_done = true;
-            return true;
+        // 1. Draft up to `req_depth` tokens sequentially using 1-layer MTP head
+        if (impl_->mtp.loaded && req_depth > 0) {
+            const int need_mtp_kv = std::min(opts_.max_ctx, std::max(cur_pos_, m.pos) + req_depth + 1);
+            if (!impl_->ensure_kv_mapped(need_mtp_kv, cfg_, opts_, stats_, err)) return false;
+            draft_ids.reserve((size_t)req_depth);
         }
-        // 1. Draft `req_depth` tokens sequentially using 1-layer MTP head
-        const int need_mtp_kv = std::min(opts_.max_ctx, std::max(cur_pos_, m.pos) + req_depth + 1);
-        if (!impl_->ensure_kv_mapped(need_mtp_kv, cfg_, opts_, stats_, err)) return false;
-        draft_ids.reserve((size_t)req_depth);
         int cur_tok = last_token;
         __nv_bfloat16* cur_h = gl.d_saved_last_h;
 
-        for (int d = 0; d < req_depth; ++d) {
+        for (int d = 0; impl_->mtp.loaded && d < req_depth; ++d) {
             if (m.pos >= opts_.max_ctx) break;
+            if (cost_policy && !impl_->mtp_policy.more(conf, req_depth)) break;
             impl_->prof.begin_unit(NcUnitKind::Draft, 1, m.pos, stats_);
             impl_->run_mtp_step(gl, cfg_, cur_tok, cur_h, gl.d_final_h,
                                 opts_.shortcut_overlap, opts_.promote_thresh, stats_, d > 0);
@@ -6266,15 +6300,33 @@ bool NcEngine::step_mtp_impl(int last_token, int depth, const NcSamplingParams* 
             draft_head.N = draft_n;
             impl_->linear(gl, gl.d_final_h, draft_head, gl.d_logits, 1);
             impl_->prof3(NcTag::LmHead, nc_prof_weight_bytes(draft_head));
-            nc_argmax_f32(gl.d_logits, draft_n, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
+            nc_draft_top1_f32(gl.d_logits, draft_n, gl.d_argmax_id, gl.d_argmax_val, gl.stream);
             impl_->prof3(NcTag::Argmax);
             impl_->prof2(NcTag::DraftLogits);
-            int pred = 0;
-            NC_CUDA_CHECK(impl_->read_ids_sync(gl, gl.d_argmax_id, 1, &pred));
+            struct { int32_t id; float p; } top = {0, 0.0f};
+            NC_CUDA_CHECK(impl_->read_ids_sync(gl, gl.d_argmax_id, 2, reinterpret_cast<int32_t*>(&top)));
             impl_->prof.mark(NcProfiler::LALL, NcTag::UnitEnd);   // after the sync: the unit's anchor
             impl_->prof.end_unit(stats_);
-            draft_ids.push_back(pred);
-            cur_tok = pred;
+            draft_ids.push_back(top.id);
+            conf.push_back(top.p);
+            cur_tok = top.id;
+        }
+        if (cost_policy) draft_ids.resize((size_t)impl_->mtp_policy.keep(conf));
+        t_verify = std::chrono::steady_clock::now();
+        if (draft_ids.empty()) {
+            // plain decoding; the forward appends the MTP head's own cache entry again if a dropped draft left one
+            if (m.loaded) m.pos = saved_mtp_pos;
+            int nxt = 0;
+            if (sp) {
+                std::vector<float> lg;
+                if (!forward_tokens(&last_token, 1, true, &lg, nullptr, err)) return false;
+                nxt = nc_sample_logits(lg.data(), (int)lg.size(), *sp, *rng);
+            } else if (!forward_tokens(&last_token, 1, false, nullptr, &nxt, err)) {
+                return false;
+            }
+            out_tokens.push_back(nxt);
+            cost_done = true;
+            return true;
         }
     }
     impl_->prof.step_point(0);

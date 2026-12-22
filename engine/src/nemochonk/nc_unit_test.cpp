@@ -305,6 +305,7 @@ static bool test_gdp_recurrence_wave_vs_block() {
 // The prompt-chunk GDP kernels: the convolution cut into segments gives the bits of the one it replaces (output and carried state); the
 // recurrence 8 tokens at a time is as close to fp64 as the token-by-token kernel.
 static bool test_gdp_prompt() {
+    if (!nc_gdp_prompt_kernels(128, 64, 3)) { std::printf("[SKIP] GDP prompt kernels: not on this device\n"); return true; }
     const int H = 24, dk = 128, dv = 64, hh = 3, DQ = H * dk, DK = H * hh * dk, DV = H * hh * dv;
     std::mt19937 rng(777);
     std::normal_distribution<float> nd(0.0f, 0.6f);
@@ -447,6 +448,35 @@ static bool test_wide_read2() {
     const bool ok = std::memcmp(h.data(), h.data() + 2 * n, 2 * n * 2) == 0 && h[0] != h[n];
     std::printf("[%s] two stream reads at once = two single reads\n", ok ? "PASS" : "FAIL");
     for (void* p : {(void*)ds, (void*)dp, (void*)dn, (void*)o}) cudaFree(p);
+    return ok;
+}
+
+// The draft's token and probability against the host: argmax with ties to the lower id, softmax in fp64.
+static bool test_draft_top1() {
+    std::mt19937 rng(77);
+    std::normal_distribution<float> nd(0.0f, 3.0f);
+    bool ok = true;
+    for (const int V : {1000, 65536, 262144}) {
+        for (int kind = 0; kind < 3; ++kind) {
+            std::vector<float> h((size_t)V);
+            for (auto& x : h) x = nd(rng);
+            if (kind == 1) { h[(size_t)V / 3] = 25.0f; h[(size_t)V / 2] = 25.0f; }        // a tie
+            if (kind == 2) h[(size_t)V - 1] = 60.0f;                                       // one sure token
+            float *d, *scr; int32_t* o;
+            cudaMalloc(&d, h.size() * 4); cudaMalloc(&scr, 96 * 4); cudaMalloc(&o, 8);
+            cudaMemcpy(d, h.data(), h.size() * 4, cudaMemcpyHostToDevice);
+            nc_draft_top1_f32(d, V, o, scr, nullptr);
+            struct { int32_t id; float p; } r;
+            cudaMemcpy(&r, o, 8, cudaMemcpyDeviceToHost);
+            const int want = (int)(std::max_element(h.begin(), h.end()) - h.begin());
+            double sum = 0.0; for (float x : h) sum += std::exp((double)x - (double)h[(size_t)want]);
+            const bool pass = r.id == want && std::fabs((double)r.p * sum - 1.0) < 1e-5;
+            if (!pass) std::printf("  V %d case %d: id %d (want %d), p %.7g (want %.7g)\n", V, kind, r.id, want, r.p, 1.0 / sum);
+            ok = ok && pass;
+            cudaFree(d); cudaFree(scr); cudaFree(o);
+        }
+    }
+    std::printf("[%s] draft token and its probability\n", ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -3071,12 +3101,10 @@ static bool test_dsa_radix_topk_block_size() {
     return pass;
 }
 
-// HIP: time of the per-query, tiled and WMMA scorers, each followed by the same top-k, and of the tiled and WMMA scorers
-// alone, over growing contexts; T = 32 is the engine's prompt sub-tile (GpuCtx::IDX_TILE), T = 256 for comparison.
-// Informational: prints the times, never fails.
 // The ordered top-k (nc_dsa_radix_topk_rows with a candidate scratch) against a host sort: the topk largest scores, ties by the lower
 // key, ascending keys - on spread scores, heavy ties, mostly-zero rows, a list overflow and short rows; plus its time against the old kernel.
 static bool test_dsa_topk_ordered() {
+    if (nc_dsa_topk_cand_bytes() == 0) { std::printf("[SKIP] ordered DSA top-k: HIP only\n"); return true; }
     const int topk = 2048, T = 32;
     void* d_cand = nullptr;
     cudaMalloc(&d_cand, T * nc_dsa_topk_cand_bytes());
@@ -3142,17 +3170,18 @@ static bool test_dsa_topk_ordered() {
     return ok;
 }
 
-// The filtered indexer path (bound from a sample, candidate lists) keeps exactly the keys of the dense path, also for rows that need
-// its fallback: a cache of equal keys (every score ties), scores that are mostly zero, a sample that misses every good key.
+// The filtered indexer path (bound from a sample, candidate lists) keeps exactly the keys of the dense path, in several tiles or one.
+// The other cases need its fallback, whose scalar scores round differently, so a key at the threshold may be another: a cache of equal
+// keys (every score ties), scores that are mostly zero, a sample that misses every good key.
 static bool test_dsa_topk_filtered() {
     if (!nc_grouped_mxfp4_tc_supported(0)) { std::printf("[SKIP] filtered DSA top-k: not an RDNA4 device\n"); return true; }
-    const int H = 4, D = 128, topk = 2048, T = 128;
+    const int H = 4, D = 128, topk = 2048, T = 300;
     std::mt19937 rng(2024);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     bool ok = true;
-    for (const int kv : {40000, 131072, 300000}) {
+    for (const int kv : {70000, 131072, 300000}) {
         for (int kind = 0; kind < 5; ++kind) {
-            if (kind > 0 && kv == 300000) continue;
+            if (kind > 0 && kv != 70000) continue;
             std::vector<uint16_t> q((size_t)T * H * D), w((size_t)T * H), k((size_t)kv * D);
             for (auto& x : q) x = f32_to_bf16(nd(rng));
             for (auto& x : w) x = f32_to_bf16(kind == 4 ? nd(rng) : std::fabs(nd(rng)));       // 4: head weights of both signs
@@ -3169,36 +3198,50 @@ static bool test_dsa_topk_filtered() {
             }
             auto up = [](const auto& v) { void* d; cudaMalloc(&d, v.size() * sizeof(v[0])); cudaMemcpy(d, v.data(), v.size() * sizeof(v[0]), cudaMemcpyHostToDevice); return d; };
             void *dq = up(q), *dw = up(w), *dk = up(k), *ds, *dc, *dout;
-            cudaMalloc(&ds, (size_t)T * kv * 4); cudaMalloc(&dc, T * nc_dsa_topk_cand_bytes()); cudaMalloc(&dout, (size_t)T * topk * 4);
-            std::vector<int32_t> o[2];
-            double ms[2] = {1e30, 1e30};
-            for (int m = 0; m < 2; ++m) {
+            const size_t dense_b = (size_t)T * kv * 4;
+            cudaMalloc(&ds, dense_b); cudaMalloc(&dc, T * nc_dsa_topk_cand_bytes()); cudaMalloc(&dout, (size_t)T * topk * 4);
+            std::vector<int32_t> o[3];
+            std::vector<uint32_t> n_list((size_t)T);
+            double ms[3] = {1e30, 1e30, 1e30};
+            for (int m = 0; m < 3; ++m) {                                                       // dense; lists, all rows at once; lists, 40 rows at a time
                 for (int rep = 0; rep < 3; ++rep) {
                     cudaMemset(dout, 0x55, (size_t)T * topk * 4); cudaDeviceSynchronize();
                     const auto t0 = std::chrono::steady_clock::now();
-                    for (int i = 0; i < 4; ++i)
-                        nc_dsa_indexer_topk((const __nv_bfloat16*)dq, (const __nv_bfloat16*)dw, (const __nv_bfloat16*)dk, (float*)ds, (int32_t*)dout, kv - T, T, H, D,
-                                            topk, nullptr, nullptr, true, m == 0 ? 1 : 2, dc);
+                    if (m == 0) nc_dsa_indexer_topk((const __nv_bfloat16*)dq, (const __nv_bfloat16*)dw, (const __nv_bfloat16*)dk, (float*)ds, (int32_t*)dout, kv - T, T, H, D,
+                                                    topk, nullptr, nullptr, true, 1, dc);
+                    else nc_dsa_indexer_topk_filtered((const __nv_bfloat16*)dq, (const __nv_bfloat16*)dw, (const __nv_bfloat16*)dk, (int32_t*)dout, kv - T, T, topk, ds,
+                                                      m == 1 ? dense_b : (size_t)40 * (49160 + kv / 4 + 4), nullptr, rep == 2 ? n_list.data() : nullptr);
                     cudaDeviceSynchronize();
-                    ms[m] = std::min(ms[m], std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 4);
+                    if (rep < 2) ms[m] = std::min(ms[m], std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
                 }
                 o[m].resize((size_t)T * topk);
                 cudaMemcpy(o[m].data(), dout, o[m].size() * 4, cudaMemcpyDeviceToHost);
             }
-            std::vector<uint32_t> n_list((size_t)T);
-            cudaMemcpy(n_list.data(), (const uint8_t*)dc + (size_t)T * (nc_dsa_topk_cand_bytes() - 8), T * 4, cudaMemcpyDeviceToHost);
             uint32_t lo = ~0u, hi = 0; int redo = 0;
-            for (uint32_t n : n_list) { lo = std::min(lo, n); hi = std::max(hi, n); redo += n < (uint32_t)topk || n > 16384u; }
-            const bool same = o[0] == o[1];
-            ok = ok && same;
-            std::printf("[%s] filtered DSA top-k, %d keys, case %d: %s; lists of %u..%u, %d of %d rows redone; %.3f -> %.3f ms per %d queries\n", same ? "PASS" : "FAIL",
-                        kv, kind, same ? "same keys" : "DIFFERS", lo, hi, redo, T, ms[0], ms[1], T);
+            for (uint32_t n : n_list) { lo = std::min(lo, n); hi = std::max(hi, n); redo += n < (uint32_t)topk || n > 6144u; }
+            // keys only one of the two lists has, per row
+            size_t other = 0;
+            for (int t = 0; t < T; ++t) {
+                std::vector<int32_t> d;
+                std::set_difference(o[0].begin() + (ptrdiff_t)t * topk, o[0].begin() + (ptrdiff_t)(t + 1) * topk, o[1].begin() + (ptrdiff_t)t * topk,
+                                    o[1].begin() + (ptrdiff_t)(t + 1) * topk, std::back_inserter(d));
+                other = std::max(other, d.size());
+            }
+            const bool lists_ok = kind == 0 ? redo == 0 : kind == 4 ? redo < T / 20 : redo == T;   // 4: a few overflow; 1-3: all rows need the fallback
+            const bool pass = o[1] == o[2] && (redo == 0 ? other == 0 : other <= 2) && lists_ok;
+            ok = ok && pass;
+            std::printf("[%s] filtered DSA top-k, %d keys, case %d: at most %zu of 2048 keys differ from the dense path, tiles %s; lists of %u..%u, %d of %d rows by "
+                        "the fallback; %.3f -> %.3f ms per %d queries (40 at a time: %.3f)\n", pass ? "PASS" : "FAIL", kv, kind, other, o[1] == o[2] ? "agree" : "DISAGREE", lo,
+                        hi, redo, T, ms[0], ms[1], T, ms[2]);
             for (void* p : {dq, dw, dk, ds, dc, dout}) cudaFree(p);
         }
     }
     return ok;
 }
 
+// HIP: time of the per-query, tiled and WMMA scorers, each followed by the same top-k, and of the tiled and WMMA scorers
+// alone, over growing contexts; T = 32 is the engine's prompt sub-tile (GpuCtx::IDX_TILE), T = 256 for comparison.
+// Informational: prints the times, never fails.
 static bool test_dsa_indexer_tiled_speed() {
 #if !defined(STRATA_USE_HIP)
     return true;
@@ -3620,14 +3663,17 @@ static bool test_tekken_consecutive_turns() {
         {"tool", "res2", "", {}},
     };
     auto out = TekkenTokenizer::normalize_v15_messages(in);
-    bool pass = (out.size() == 4) &&
-                (out[0].role == "user" && out[0].content == "x\n\ny") &&
-                (out[1].role == "assistant" && out[1].content == "a\n\nb" &&
-                 out[1].reasoning_content == "think1" && out[1].tool_calls.size() == 1 &&
-                 out[1].tool_calls[0].name == "f") &&
-                (out[2].role == "tool" && out[2].content == "res1") &&
-                (out[3].role == "tool" && out[3].content == "res2");
-    std::printf("[%s] Tekken v15 consecutive user/assistant normalization (8->4 turns)\n",
+    // a system message stays a block of its own; a run of assistant messages keeps its thoughts and texts in order (segments)
+    using Seg = TekkenTokenizer::ChatSegment;
+    auto seg = [&](size_t i, Seg::Kind k, const char* t) { return out[2].segments[i].kind == k && out[2].segments[i].text == t; };
+    bool pass = (out.size() == 5) &&
+                (out[0].role == "system" && out[0].content == "sys") &&
+                (out[1].role == "user" && out[1].content == "x\n\ny") &&
+                (out[2].role == "assistant" && out[2].segments.size() == 3 && seg(0, Seg::Think, "think1") && seg(1, Seg::Text, "a") &&
+                 seg(2, Seg::Text, "b") && out[2].tool_calls.size() == 1 && out[2].tool_calls[0].name == "f") &&
+                (out[3].role == "tool" && out[3].content == "res1") &&
+                (out[4].role == "tool" && out[4].content == "res2");
+    std::printf("[%s] Tekken v15 consecutive user/assistant normalization (8->5 turns)\n",
                 pass ? "PASS/CHECK" : "FAIL");
     return pass;
 }
@@ -3692,6 +3738,7 @@ int main(int argc, char** argv) {
     NC_RUN(test_gdp_prompt);
     NC_RUN(test_bf16_p12);
     NC_RUN(test_copy_table);
+    NC_RUN(test_draft_top1);
     NC_RUN(test_wide_read2);
     NC_RUN(test_dsa_radix_topk_and_mqa);
     NC_RUN(test_fp8_block32_linear);

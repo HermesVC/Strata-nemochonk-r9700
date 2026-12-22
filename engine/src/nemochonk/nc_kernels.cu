@@ -2708,7 +2708,6 @@ k_dsa_indexer_scores_tiled(const __nv_bfloat16* __restrict__ q_idx,
 // (nc_unit_test: test_dsa_indexer_wmma_vs_fp64.)
 constexpr int kIdxWmmaQ = 32;
 constexpr int kIdxWmmaKeys = 64;
-constexpr int kIdxRedoMark = -2;   // first top-k entry of a row that needs the dense path (k_dsa_topk_ordered)
 constexpr int kIdxWmmaRow = 136;   // bf16 per staged key row: 128 + 8, so the 16 rows a fragment load reads spread over the banks
 
 __global__ void __launch_bounds__(128)
@@ -2716,20 +2715,13 @@ k_dsa_indexer_scores_wmma(const __nv_bfloat16* __restrict__ q_idx,
                           const __nv_bfloat16* __restrict__ w_idx,
                           const __nv_bfloat16* __restrict__ idx_k_cache,
                           float* __restrict__ scores,
-                          int pos_start, int T, int score_stride, int nsub, float w_scale,
-                          const int32_t* __restrict__ redo, int redo_stride) {   // redo: only blocks with a row marked there (kIdxRedoMark)
+                          int pos_start, int T, int score_stride, int nsub, float w_scale) {
 #if defined(__GFX12__)
-    using b8_t = short __attribute__((ext_vector_type(8)));
-    using f8_t = float __attribute__((ext_vector_type(8)));
+    using rdna4::b8_t;
+    using rdna4::f8_t;
     const int t0 = blockIdx.y * kIdxWmmaQ;
     const int jb = blockIdx.x * kIdxWmmaKeys * nsub;
     const int t_last = min(T, t0 + kIdxWmmaQ) - 1;
-    if (redo != nullptr) {
-        bool any = false;
-        #pragma unroll 1
-        for (int t = t0; t <= t_last; ++t) any = any || redo[(int64_t)t * redo_stride] == kIdxRedoMark;
-        if (!any) return;
-    }
     if (jb > pos_start + t_last) return;              // every key of the block is past every query of the block (uniform)
     const int tid   = threadIdx.x;
     const int wid   = tid >> 5;
@@ -2799,7 +2791,7 @@ k_dsa_indexer_scores_wmma(const __nv_bfloat16* __restrict__ q_idx,
 #else
     // only gfx12 has this body; nc_idx_wmma_choice never picks it elsewhere - fail loudly rather than leave scores unwritten
     (void)q_idx; (void)w_idx; (void)idx_k_cache; (void)scores; (void)pos_start; (void)T; (void)score_stride; (void)nsub;
-    (void)w_scale; (void)redo; (void)redo_stride;
+    (void)w_scale;
     __builtin_trap();
 #endif
 }
@@ -2984,6 +2976,7 @@ __global__ void k_dsa_radix_topk(const float* __restrict__ scores, int score_str
     }
 }
 
+#if defined(STRATA_USE_HIP)   // its shared memory (61.6 KB) is more than CUDA allows, and it was measured on RDNA4 only
 // The same selection for prompt sub-tiles and decode windows with two reads of the row instead of six, and one answer: the topk
 // largest scores, ties by the lower key, in ascending key order (k_dsa_radix_topk emits in the order its atomics land, so two runs sum
 // the attention over the kept keys in different orders).  One block of 32 waves per row:
@@ -3029,35 +3022,49 @@ __device__ __forceinline__ void d_topk_find_bin(const uint32_t* s_hist, uint32_t
     __syncthreads();
 }
 
-// SRC: what the row's scores are.
-enum class TopkSrc { Dense,   // scores[t]
-                     List,    // cand[t] holds n_cand[t] keys, everything from a bound up; a list that is short or overflowed marks the row
-                     Redo };  // Dense, for the rows List has marked
-
-template <TopkSrc SRC>
+// LIST: the row's candidates are already in cand (n_cand of them, everything from a bound up: k_dsa_scores_filter).  A list that is too
+// short or overflowed is dropped and the row's scores are computed here, with the arithmetic of k_dsa_indexer_scores_vec.
+struct TopkRowScorer { const __nv_bfloat16* q; const __nv_bfloat16* w; const __nv_bfloat16* k; float w_scale; };   // [T, 4, 128], [T, 4], [keys, 128]
+template <bool LIST>
 __global__ void __launch_bounds__(kTopkThreads) k_dsa_topk_ordered(const float* __restrict__ scores, int score_stride,
-                                                                   uint2* __restrict__ cand, const uint32_t* __restrict__ n_cand_in,
-                                                                   int32_t* __restrict__ topk_out, int pos_start, int topk) {
+                                                                   uint2* __restrict__ cand, int cand_cap, const uint32_t* __restrict__ n_cand_in,
+                                                                   TopkRowScorer sc, int32_t* __restrict__ topk_out, int pos_start, int topk) {
     const int t = blockIdx.x, tid = threadIdx.x;
     const int kv_len = pos_start + t + 1;
     int32_t* dst = topk_out + (int64_t)t * topk;
-    if (SRC == TopkSrc::Redo && dst[0] != kIdxRedoMark) return;
-    if (SRC == TopkSrc::List && (n_cand_in[t] < (uint32_t)topk || n_cand_in[t] > (uint32_t)kTopkCand)) {
-        if (tid == 0) dst[0] = kIdxRedoMark;
-        return;
-    }
     if (kv_len <= topk) {
         for (int i = tid; i < topk; i += kTopkThreads) dst[i] = (i < kv_len) ? i : -1;
         return;
     }
-    const float4* row = reinterpret_cast<const float4*>(scores + (int64_t)t * score_stride);
-    uint2* list = cand + (int64_t)t * kTopkCand;
+    const float4* row = LIST ? nullptr : reinterpret_cast<const float4*>(scores + (int64_t)t * score_stride);
+    uint2* list = cand + (int64_t)t * cand_cap;
     __shared__ uint32_t s_hist[2048];
     __shared__ uint32_t s_map[kTopkMapWords];
     __shared__ uint32_t s_wave[32];
     __shared__ uint32_t s_res[4];
 
     auto each_key = [&](auto&& fn) {     // every key of the row
+        if constexpr (LIST) {
+            for (int j = tid; j < kv_len; j += kTopkThreads) {
+                float total = 0.0f;
+                #pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    float dot = 0.0f;
+                    for (int d = 0; d < 128; d += 8) {
+                        const uint4 a = *reinterpret_cast<const uint4*>(sc.q + ((int64_t)t * 4 + h) * 128 + d), b = *reinterpret_cast<const uint4*>(sc.k + (int64_t)j * 128 + d);
+                        const uint32_t x[4] = {a.x, a.y, a.z, a.w}, y[4] = {b.x, b.y, b.z, b.w};
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const float2 u = nc_bf162_to_f32x2_dev(x[i]), v = nc_bf162_to_f32x2_dev(y[i]);
+                            dot = fmaf(u.x, v.x, fmaf(u.y, v.y, dot));
+                        }
+                    }
+                    total = fmaf(nc_bf16_to_f32_dev(sc.w[(int64_t)t * 4 + h]) * sc.w_scale, fmaxf(0.0f, dot), total);
+                }
+                fn(float_to_ordered_u32(total), j);
+            }
+            return;
+        }
         for (int j = tid * 4; j < kv_len; j += 4 * kTopkThreads) {
             const float4 v = row[j >> 2];
             fn(float_to_ordered_u32(v.x), j);
@@ -3066,7 +3073,8 @@ __global__ void __launch_bounds__(kTopkThreads) k_dsa_topk_ordered(const float* 
             if (j + 3 < kv_len) fn(float_to_ordered_u32(v.w), j + 3);
         }
     };
-    int n_list = (SRC == TopkSrc::List) ? (int)n_cand_in[t] : -1;   // -1: no list, read the row
+    int n_list = -1;                     // -1: no list, read the row
+    if (LIST && n_cand_in[t] >= (uint32_t)topk && n_cand_in[t] <= (uint32_t)cand_cap) n_list = (int)n_cand_in[t];
     auto each = [&](auto&& fn) {         // every key that can still matter
         if (n_list < 0) { each_key(fn); return; }
         for (int i = tid; i < n_list; i += kTopkThreads) { const uint2 c = list[i]; fn(c.x, (int)c.y); }
@@ -3083,7 +3091,7 @@ __global__ void __launch_bounds__(kTopkThreads) k_dsa_topk_ordered(const float* 
     d_topk_find_bin(s_hist, s_wave, s_res, (uint32_t)topk, bin, rank, count);
     const uint32_t top = bin;
     const uint32_t n_cand = (uint32_t)topk - rank + count;
-    if (SRC != TopkSrc::List && n_cand <= (uint32_t)kTopkCand) {
+    if (n_list < 0 && n_cand <= (uint32_t)cand_cap) {
         if (tid == 0) s_res[3] = 0;
         __syncthreads();
         each_key([&](uint32_t key, int j) {
@@ -3145,16 +3153,15 @@ __global__ void __launch_bounds__(kTopkThreads) k_dsa_topk_ordered(const float* 
     }
 }
 
-#if defined(STRATA_USE_HIP)
-// Prompt rows over a long cache: the topk best keys without writing and reading back every score.
+// Prompt rows over a long cache: the topk best keys without writing and reading back every score (nc_dsa_indexer_topk_filtered).
 //   1. every kIdxSampleStep-th key is scored (k_dsa_scores_filter<false>);
 //   2. k_dsa_sample_bound: the row's bound is the sample's score of rank topk / step + 6 sigma, rounded down;
 //   3. every key is scored; the ones at or above the bound go into the row's list (k_dsa_scores_filter<true>);
-//   4. k_dsa_topk_ordered<List> selects from the list.
-// Same scores as k_dsa_indexer_scores_wmma, so a list with at least topk keys holds the topk best of the row.  A row with fewer, or
-// with more than kTopkCand, is scored and selected again the dense way (Redo).
+//   4. k_dsa_topk_ordered<true> selects from the list.
+// Same scores as k_dsa_indexer_scores_wmma, so a list with at least topk keys holds the topk best of the row.
 constexpr int kIdxSampleStep = 16;
-constexpr int kIdxFilterMinKeys = 32768;
+constexpr int kIdxFilterMinKeys = 65536;     // over shorter caches the full score rows are as fast
+constexpr int kIdxFilterCand = 6144;         // list entries per row; 1.87 M rows of a 299K-token text had lists of 2315 .. 4175 (topk 2048)
 
 __global__ void __launch_bounds__(kTopkThreads) k_dsa_sample_bound(const float* __restrict__ sample, int stride, uint32_t* __restrict__ bound,
                                                                    int pos_start, int rank_in) {
@@ -3187,10 +3194,10 @@ template <bool FILTER>
 __global__ void __launch_bounds__(32) k_dsa_scores_filter(const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ w_idx,
                                                           const __nv_bfloat16* __restrict__ idx_k_cache, float* __restrict__ sample, int sample_stride,
                                                           const uint32_t* __restrict__ bound, uint2* __restrict__ cand, uint32_t* __restrict__ n_cand,
-                                                          int pos_start, int T, int nsub, float w_scale) {
+                                                          int pos_start, int T, int nsub, float w_scale) {   // cand: kIdxFilterCand per row
 #if defined(__GFX12__)
-    using b8_t = short __attribute__((ext_vector_type(8)));
-    using f8_t = float __attribute__((ext_vector_type(8)));
+    using rdna4::b8_t;
+    using rdna4::f8_t;
     constexpr int STEP = FILTER ? 1 : kIdxSampleStep;
     const int lane = threadIdx.x, l16 = lane & 15, khalf = lane >> 4;
     const int t0 = blockIdx.x * 8, j_last = pos_start + min(T, t0 + 8) - 1;
@@ -3252,7 +3259,7 @@ __global__ void __launch_bounds__(32) k_dsa_scores_filter(const __nv_bfloat16* _
                     if (half != 0u && l16 == 0) base = atomicAdd(&n_cand[t], (uint32_t)__popc(half));
                     base = __shfl_sync(0xFFFFFFFFu, base, 16 * khalf);
                     const uint32_t at = base + (uint32_t)__popc(half & ((1u << l16) - 1u));
-                    if (keep && at < (uint32_t)kTopkCand) cand[(int64_t)t * kTopkCand + at] = make_uint2(key, (uint32_t)j);
+                    if (keep && at < (uint32_t)kIdxFilterCand) cand[(int64_t)t * kIdxFilterCand + at] = make_uint2(key, (uint32_t)j);
                 }
             }
         }
@@ -3429,7 +3436,7 @@ void nc_dsa_indexer_scores(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_id
         const int nsub = std::max(1, std::min(8, max_kv / (kIdxWmmaKeys * 256)));
         dim3 grid((max_kv + kIdxWmmaKeys * nsub - 1) / (kIdxWmmaKeys * nsub), (T + kIdxWmmaQ - 1) / kIdxWmmaQ);
         k_dsa_indexer_scores_wmma<<<grid, 128, 0, stream>>>(
-            q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, nsub, w_scale, nullptr, 0);
+            q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, nsub, w_scale);
     } else
 #endif
 #if !defined(STRATA_USE_HIP)
@@ -3457,7 +3464,13 @@ void nc_dsa_indexer_scores(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_id
 }
 
 // Bytes per row of the candidate scratch nc_dsa_radix_topk_rows can use.
-size_t nc_dsa_topk_cand_bytes() { return (size_t)kTopkCand * sizeof(uint2) + 2 * sizeof(uint32_t); }   // the list, its length, the bound
+size_t nc_dsa_topk_cand_bytes() {
+#if defined(STRATA_USE_HIP)
+    return (size_t)kTopkCand * sizeof(uint2);
+#else
+    return 0;
+#endif
+}
 
 static bool nc_topk_ordered_choice() {
 #if defined(STRATA_USE_HIP)
@@ -3479,32 +3492,6 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch, bool use_tc, int impl, void* cand) {
     const int max_kv = pos_start + T;
-#if defined(STRATA_USE_HIP)
-    if (use_tc && cand != nullptr && T >= 64 && idx_dim == 128 && idx_heads == 4 && pos_start >= std::max(kIdxFilterMinKeys, 4 * topk) &&
-        max_kv <= kTopkMapWords * 32 && nc_idx_wmma_choice(impl == 2 ? 1 : impl) && impl != 1 && nc_topk_ordered_choice()) {
-        uint2* list = static_cast<uint2*>(cand);
-        uint32_t* n_list = reinterpret_cast<uint32_t*>(list + (size_t)T * kTopkCand);
-        uint32_t* bound = n_list + T;
-        const float w_scale = 1.0f / sqrtf((float)(idx_dim * idx_heads));
-        const int sample_stride = (max_kv - 1) / kIdxSampleStep + 1;
-        const float expect = (float)topk / kIdxSampleStep;
-        const int rank = (int)(expect + 6.0f * sqrtf(expect)) + 1;
-        auto blocks = [&](int keys, int nsub) { return dim3((T + 7) / 8, (keys + 16 * nsub - 1) / (16 * nsub)); };
-        k_dsa_scores_filter<false><<<blocks(sample_stride, 8), 32, 0, stream>>>(q_idx, w_idx, idx_k_cache, score_scratch, sample_stride, nullptr, nullptr,
-                                                                               nullptr, pos_start, T, 8, w_scale);
-        k_dsa_sample_bound<<<T, kTopkThreads, 0, stream>>>(score_scratch, sample_stride, bound, pos_start, rank);
-        cudaMemsetAsync(n_list, 0, (size_t)T * sizeof(uint32_t), stream);
-        k_dsa_scores_filter<true><<<blocks(max_kv, 32), 32, 0, stream>>>(q_idx, w_idx, idx_k_cache, nullptr, 0, bound, list, n_list, pos_start, T, 32,
-                                                                         w_scale);
-        k_dsa_topk_ordered<TopkSrc::List><<<T, kTopkThreads, 0, stream>>>(nullptr, 0, list, n_list, topk_out, pos_start, topk);
-        // the rows whose list did not work out (none, as a rule)
-        const int nsub = std::max(1, std::min(8, max_kv / (kIdxWmmaKeys * 256)));
-        const dim3 grid((max_kv + kIdxWmmaKeys * nsub - 1) / (kIdxWmmaKeys * nsub), (T + kIdxWmmaQ - 1) / kIdxWmmaQ);
-        k_dsa_indexer_scores_wmma<<<grid, 128, 0, stream>>>(q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, max_kv, nsub, w_scale, topk_out, topk);
-        k_dsa_topk_ordered<TopkSrc::Redo><<<T, kTopkThreads, 0, stream>>>(score_scratch, max_kv, list, nullptr, topk_out, pos_start, topk);
-        return;
-    }
-#endif
     nc_dsa_indexer_scores(q_idx, w_idx, idx_k_cache, score_scratch, pos_start, T, idx_heads, idx_dim, stream, use_tc, impl);
     if (T == 1 && max_kv > 8192 && max_kv > topk && topk_scratch != nullptr) {
         uint32_t* g_hist = topk_scratch;
@@ -3522,16 +3509,60 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
     }
 }
 
+bool nc_dsa_filter_applies(int pos_start, int T, int idx_heads, int idx_dim, int topk) {
+#if defined(STRATA_USE_HIP)
+    return T >= 64 && idx_dim == 128 && idx_heads == 4 && pos_start >= std::max(kIdxFilterMinKeys, 4 * topk) && 2 * topk <= kIdxFilterCand &&
+           pos_start + T <= kTopkMapWords * 32 && nc_idx_wmma_choice(-1) && nc_topk_ordered_choice();
+#else
+    (void)pos_start; (void)T; (void)idx_heads; (void)idx_dim; (void)topk;
+    return false;
+#endif
+}
+
+void nc_dsa_indexer_topk_filtered(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k_cache, int32_t* topk_out,
+                                  int pos_start, int T, int topk, void* scratch, size_t scratch_bytes, cudaStream_t stream, uint32_t* list_lengths) {
+#if defined(STRATA_USE_HIP)
+    const int sample_stride = (pos_start + T - 1) / kIdxSampleStep + 1;
+    const float w_scale = 1.0f / sqrtf(128.0f * 4.0f), expect = (float)topk / kIdxSampleStep;
+    const int rank = (int)(expect + 6.0f * sqrtf(expect)) + 1;
+    // per row: the sample's scores, the list, its length, the bound
+    const size_t row_b = (size_t)sample_stride * sizeof(float) + (size_t)kIdxFilterCand * sizeof(uint2) + 2 * sizeof(uint32_t);
+    const int rows = (int)std::min<size_t>(scratch_bytes / row_b, (size_t)T) & ~7;
+    if (rows < 8) { std::fprintf(stderr, "[nc] FATAL: the indexer scratch (%zu bytes) holds no 8 rows\n", scratch_bytes); std::abort(); }
+    for (int t0 = 0; t0 < T; t0 += rows) {
+        const int n = std::min(rows, T - t0), pos = pos_start + t0;
+        uint2* list = static_cast<uint2*>(scratch);
+        uint32_t* n_list = reinterpret_cast<uint32_t*>(list + (size_t)rows * kIdxFilterCand);
+        uint32_t* bound = n_list + rows;
+        float* sample = reinterpret_cast<float*>(bound + rows);
+        const TopkRowScorer sc{q_idx + (int64_t)t0 * 4 * 128, w_idx + (int64_t)t0 * 4, idx_k_cache, w_scale};
+        auto blocks = [&](int keys, int nsub) { return dim3((n + 7) / 8, (keys + 16 * nsub - 1) / (16 * nsub)); };
+        k_dsa_scores_filter<false><<<blocks(sample_stride, 8), 32, 0, stream>>>(sc.q, sc.w, sc.k, sample, sample_stride, nullptr, nullptr, nullptr, pos, n, 8,
+                                                                               w_scale);
+        k_dsa_sample_bound<<<n, kTopkThreads, 0, stream>>>(sample, sample_stride, bound, pos, rank);
+        cudaMemsetAsync(n_list, 0, (size_t)n * sizeof(uint32_t), stream);
+        k_dsa_scores_filter<true><<<blocks(pos + n, 32), 32, 0, stream>>>(sc.q, sc.w, sc.k, nullptr, 0, bound, list, n_list, pos, n, 32, w_scale);
+        k_dsa_topk_ordered<true><<<n, kTopkThreads, 0, stream>>>(nullptr, 0, list, kIdxFilterCand, n_list, sc, topk_out + (int64_t)t0 * topk, pos, topk);
+        if (list_lengths) cudaMemcpyAsync(list_lengths + t0, n_list, (size_t)n * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream);
+    }
+#else
+    (void)q_idx; (void)w_idx; (void)idx_k_cache; (void)topk_out; (void)pos_start; (void)T; (void)topk; (void)scratch; (void)scratch_bytes; (void)stream;
+    (void)list_lengths;
+#endif
+}
+
 // One block per query row.  With cand (nc_dsa_topk_cand_bytes per row) and rows its shared-memory map can hold, k_dsa_topk_ordered.
 // Otherwise k_dsa_radix_topk: rows over a context of more than 16K keys (score_stride) get 1024 threads there, four times the loads in
 // flight per block for the same passes; the kept set does not depend on the block size.  threads 0: choose by score_stride.
 void nc_dsa_radix_topk_rows(const float* scores, int score_stride, int32_t* topk_out, int pos_start, int T, int topk,
                             int threads, cudaStream_t stream, void* cand) {
+#if defined(STRATA_USE_HIP)
     if (cand != nullptr && threads <= 0 && score_stride <= kTopkMapWords * 32 && nc_topk_ordered_choice()) {
-        k_dsa_topk_ordered<TopkSrc::Dense><<<T, kTopkThreads, 0, stream>>>(scores, score_stride, static_cast<uint2*>(cand), nullptr, topk_out,
-                                                                           pos_start, topk);
+        k_dsa_topk_ordered<false><<<T, kTopkThreads, 0, stream>>>(scores, score_stride, static_cast<uint2*>(cand), kTopkCand, nullptr,
+                                                                  TopkRowScorer{}, topk_out, pos_start, topk);
         return;
     }
+#endif
     if (threads <= 0) threads = (score_stride > 16384) ? 1024 : 256;
     k_dsa_radix_topk<<<T, threads, 0, stream>>>(scores, score_stride, topk_out, pos_start, topk);
 }
@@ -3728,7 +3759,8 @@ __global__ void __launch_bounds__(128) k_mqa_attn_wmma(const __nv_bfloat16* __re
     __shared__ __align__(16) uint8_t s_q[16 * 512];               // Q fragments [16-dim step][lane]: head l16, dims 16 ks + 8 half ..+7
     __shared__ __align__(16) union { uint8_t v[NW][16 * ROWB]; float o[16][256]; } u;   // the step's V rows; the sums while they merge
     __shared__ float s_s[NW][16][16];                             // scores [head][key]
-    __shared__ float s_m[NW][16];
+    __shared__ float s_m[NW][16];                                 // the waves' references
+    __shared__ float s_l[16];                                     // the merged sums of P
     const uint4* q_in = reinterpret_cast<const uint4*>(q + ((int64_t)t * n_heads + hg * 16) * 256);
     for (int i = tid; i < 512; i += 128) reinterpret_cast<uint4*>(s_q)[i] = q_in[(i & 15) * 32 + (i >> 5) * 2 + ((i >> 4) & 1)];
     __syncthreads();
@@ -3850,9 +3882,9 @@ __global__ void __launch_bounds__(128) k_mqa_attn_wmma(const __nv_bfloat16* __re
                 o[n] = (w == 0) ? o[n] * al : o[n] * al + *so;
                 if (w < NW - 1) *so = o[n];
             }
-            l_sum = (w == 0) ? l_sum * al : l_sum * al + s_m[0][l16];
+            l_sum = (w == 0) ? l_sum * al : l_sum * al + s_l[l16];
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
-            if (w < NW - 1 && lane < 16) s_m[0][l16] = l_sum;
+            if (w < NW - 1 && lane < 16) s_l[l16] = l_sum;
         }
         __syncthreads();
     }
@@ -4729,8 +4761,8 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w1_tc_grouped(
     // 32 inputs is dequantised once into LDS and used by up to 4 token sub-tiles of 16.  Fragment layout: A / B lane l reads
     // row l & 15, k half l >> 4 (8 BF16); the fp32 accumulator lane l holds column l & 15 (a weight row), rows
     // 8 * (l >> 4) + 0..7 (tokens).  LDS rows padded to 40 BF16 against bank conflicts.
-    using b8_t = short __attribute__((ext_vector_type(8)));
-    using f8_t = float __attribute__((ext_vector_type(8)));
+    using rdna4::b8_t;
+    using rdna4::f8_t;
     const GpuExpertGroup grp = groups[blockIdx.y];
     const int row0  = blockIdx.x * 32;
     const int tid   = threadIdx.x;       // 0..63
@@ -5027,8 +5059,8 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
     }
 #elif defined(STRATA_USE_HIP) && defined(__GFX12__)
     // RDNA4 gfx12 BF16 WMMA, the W2 counterpart of k_mxfp4_w1_tc_grouped (one dequantisation per MX block for the whole group).
-    using b8_t = short __attribute__((ext_vector_type(8)));
-    using f8_t = float __attribute__((ext_vector_type(8)));
+    using rdna4::b8_t;
+    using rdna4::f8_t;
     const GpuExpertGroup grp = groups[blockIdx.y];
     const int row0  = blockIdx.x * 32;
     const int tid   = threadIdx.x;       // 0..63
@@ -5163,15 +5195,15 @@ void nc_mxfp4_experts_gpu_grouped(
 //     values are exactly those of the other kernels: E2M1 x 2^k is exact in BF16 (d_e2m1_bf16_lut);
 //   - the 16 tanh(x / 16) of the activation is a rational approximation, and the exact tanhf decides where the result is within
 //     kActMargin fp32 ulp of a BF16 rounding boundary: the stored BF16 value is the exact path's for every float
-//     (nc_unit_test: test_moe_activation_all_floats);
+//     (nc_unit_test: test_moe_tiled_vs_grouped);
 //   - the 10 expert outputs of a token are summed in 64-bit fixed point (2^-40), not by float atomics: integer addition does not
 //     depend on the order, so the sum is the same in every run, and it is exact where the fp32 sum rounds.
 // W1's output is bit-identical to k_mxfp4_w1_tc_grouped's; the sum differs from the fp32 atomics' by rounding.
 #if defined(STRATA_USE_HIP) && defined(__GFX12__)
 namespace moe_tiled {
-using b8_t = short __attribute__((ext_vector_type(8)));
-using f8_t = float __attribute__((ext_vector_type(8)));
-using u4_t = unsigned int __attribute__((ext_vector_type(4)));
+using rdna4::b8_t;
+using rdna4::f8_t;
+using rdna4::u4_t;
 using gword_t = const __attribute__((address_space(1))) uint32_t;   // global memory: a plain pointer read from GpuExpertGroup would load as flat
 
 __device__ __forceinline__ uint32_t perm(uint32_t hi, uint32_t lo, uint32_t sel) { return __builtin_amdgcn_perm(hi, lo, sel); }
@@ -5240,13 +5272,13 @@ __device__ __forceinline__ u4_t d_act_tile(const f8_t& v, float clamp_scale, flo
     return o;
 }
 
-// *p += x in fixed point, 2^-40 (exact split of x * 2^40 into 32-bit halves; |sum| < 2^23)
+// *p += x in fixed point, 2^-40: |x| * 2^40 split exactly into 32-bit halves (what lies below 2^-40 is cut off; |sum| < 2^23)
 __device__ __forceinline__ void d_accum_fixed(long long* p, float x) {
-    const float v = x * 1099511627776.0f;
+    const float v = fabsf(x) * 1099511627776.0f;
     const float h = floorf(v * 2.3283064365386963e-10f);
     const float l = fmaf(h, -4294967296.0f, v);
-    const long long q = (static_cast<long long>(static_cast<int>(h)) << 32) + static_cast<long long>(static_cast<unsigned int>(l));
-    atomicAdd(reinterpret_cast<unsigned long long*>(p), static_cast<unsigned long long>(q));
+    const long long q = (static_cast<long long>(static_cast<unsigned int>(h)) << 32) + static_cast<long long>(static_cast<unsigned int>(l));
+    atomicAdd(reinterpret_cast<unsigned long long*>(p), static_cast<unsigned long long>(x < 0.0f ? -q : q));
 }
 
 // NS token tiles x NW weight tiles over all Kd columns.  Fragment layout: lane l reads row l & 15, columns 8 * (l >> 4) + 0..7 of a
@@ -5639,6 +5671,56 @@ void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_v
     int blocks = 32;
     k_argmax_f32_p1<<<blocks, 256, 0, stream>>>(logits, V, d_out_val + 1, d_out_id + 1);
     k_argmax_f32_p2<<<1, 32, 0, stream>>>(d_out_val + 1, d_out_id + 1, blocks, d_out_id, d_out_val);
+}
+
+// nc_draft_top1_f32: 32 blocks each find their maximum (ties: the lower id) and the sum of exp(logit - maximum); one wave joins them.
+__global__ void __launch_bounds__(256) k_draft_top1_p1(const float* __restrict__ logits, int V, float* __restrict__ scratch) {
+    __shared__ float s_v[8], s_s[8];
+    __shared__ int32_t s_i[8];
+    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    float bv = -FLT_MAX, sum = 0.0f;
+    int32_t bi = 0;
+    for (int i = blockIdx.x * 256 + tid; i < V; i += gridDim.x * 256) {
+        const float v = logits[i];
+        if (v > bv) { sum = sum * __expf(bv - v) + 1.0f; bv = v; bi = i; }
+        else sum += __expf(v - bv);
+    }
+    auto join = [](float& v, int32_t& i, float& s, float ov, int32_t oi, float os) {
+        const float m = fmaxf(v, ov);
+        s = s * __expf(v - m) + os * __expf(ov - m);
+        if (ov > v || (ov == v && oi < i)) i = oi;
+        v = m;
+    };
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        join(bv, bi, sum, __shfl_xor_sync(0xFFFFFFFFu, bv, off), __shfl_xor_sync(0xFFFFFFFFu, bi, off), __shfl_xor_sync(0xFFFFFFFFu, sum, off));
+    if (lane == 0) { s_v[wid] = bv; s_i[wid] = bi; s_s[wid] = sum; }
+    __syncthreads();
+    if (tid == 0) {
+        for (int w = 1; w < 8; ++w) join(bv, bi, sum, s_v[w], s_i[w], s_s[w]);
+        scratch[blockIdx.x] = bv;
+        scratch[32 + blockIdx.x] = sum;
+        reinterpret_cast<int32_t*>(scratch)[64 + blockIdx.x] = bi;
+    }
+}
+__global__ void __launch_bounds__(32) k_draft_top1_p2(const float* __restrict__ scratch, int32_t* __restrict__ out) {
+    const int b = threadIdx.x;
+    float v = scratch[b], s = scratch[32 + b];
+    int32_t i = reinterpret_cast<const int32_t*>(scratch)[64 + b];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, v, off), os = __shfl_xor_sync(0xFFFFFFFFu, s, off);
+        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, i, off);
+        const float m = fmaxf(v, ov);
+        s = s * __expf(v - m) + os * __expf(ov - m);
+        if (ov > v || (ov == v && oi < i)) i = oi;
+        v = m;
+    }
+    if (b == 0) { out[0] = i; reinterpret_cast<float*>(out)[1] = 1.0f / s; }
+}
+void nc_draft_top1_f32(const float* logits, int V, int32_t* out, float* scratch, cudaStream_t stream) {
+    k_draft_top1_p1<<<32, 256, 0, stream>>>(logits, V, scratch);
+    k_draft_top1_p2<<<1, 32, 0, stream>>>(scratch, out);
 }
 
 __device__ __forceinline__ float nc_splitmix_u01(uint64_t seed, uint32_t idx) {

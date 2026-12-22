@@ -235,9 +235,9 @@ void nc_gdp_conv1d_silu_qkv(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __n
                             const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* v_st, const __nv_bfloat16* v_w, int dv,
                             int T, cudaStream_t stream,
                             __nv_bfloat16* q_hist = nullptr, __nv_bfloat16* k_hist = nullptr, __nv_bfloat16* v_hist = nullptr);
-// The same for a prompt chunk (T >= 3), cut into segments that run at once; bit-identical.
 // Whether prompt chunks use nc_gdp_conv_prompt and nc_gdp_recurrence with scalars (RDNA4, NC_GDP_KERNEL not "block").
 bool nc_gdp_prompt_kernels(int dk, int dv, int n_hh);
+// The same convolution for a prompt chunk (T >= 3), cut into segments that run at once; bit-identical.
 void nc_gdp_conv_prompt(const __nv_bfloat16* q_in, __nv_bfloat16* q_out, __nv_bfloat16* q_st, const __nv_bfloat16* q_w, int dq,
                         const __nv_bfloat16* k_in, __nv_bfloat16* k_out, __nv_bfloat16* k_st, const __nv_bfloat16* k_w, int dk,
                         const __nv_bfloat16* v_in, __nv_bfloat16* v_out, __nv_bfloat16* v_st, const __nv_bfloat16* v_w, int dv,
@@ -306,12 +306,19 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
                          bool use_tc = false,
-                         int impl = -1,    // -1: NC_IDX_KERNEL (prompt chunks on RDNA4 WMMA unless "scalar"), 0 scalar, 1 WMMA,
-                                           // 2 WMMA with candidate lists instead of a full score row (the default over long caches)
+                         int impl = -1,    // -1: NC_IDX_KERNEL (prompt chunks on RDNA4 WMMA unless "scalar"), 0 scalar, 1 WMMA
                          void* cand = nullptr);   // per-row candidate scratch of nc_dsa_radix_topk_rows
 
+// The same selection for prompt chunks over a long cache (nc_dsa_filter_applies: RDNA4) by candidate lists instead of full score rows: the
+// keys of nc_dsa_indexer_topk with the ordered top-k.  scratch holds as many rows as fit (~50 KB + keys / 4 bytes each, at least 8);
+// list_lengths (tests; host memory, T entries): candidates per row.
+bool nc_dsa_filter_applies(int pos_start, int T, int idx_heads, int idx_dim, int topk);
+void nc_dsa_indexer_topk_filtered(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx, const __nv_bfloat16* idx_k_cache, int32_t* topk_out,
+                                  int pos_start, int T, int topk, void* scratch, size_t scratch_bytes, cudaStream_t stream,
+                                  uint32_t* list_lengths = nullptr);
+
 // Per-row top-k (row t keeps the topk best of its first pos_start + t + 1 scores).  With cand (T x nc_dsa_topk_cand_bytes) and threads 0,
-// on RDNA4 (NC_TOPK_KERNEL=old: never): one reproducible answer, ties by the lower key, keys ascending.  Otherwise the radix kernel,
+// on HIP (NC_TOPK_KERNEL=old: never): one reproducible answer, ties by the lower key, keys ascending.  Otherwise the radix kernel,
 // whose order (and choice among ties at the threshold) follows its atomics; threads 0 = by score_stride (1024 above 16K keys, else 256).
 size_t nc_dsa_topk_cand_bytes();
 void nc_dsa_radix_topk_rows(const float* scores, int score_stride, int32_t* topk_out, int pos_start, int T, int topk,
@@ -353,7 +360,7 @@ struct GpuExpertGroup {
     const uint8_t* w2_packed;
     const uint8_t* w2_scale;
     int32_t tok_offset;
-    int32_t count;        // 1..8 tokens in this group
+    int32_t count;        // tokens in this group: 1..8, prompt chunks up to 64
 };
 
 void nc_mxfp4_w1_act_grouped(
@@ -433,6 +440,9 @@ void nc_sk_gemv_gpu(const uint8_t* weights, int sk_bits,
 
 // Fast GPU argmax for greedy decoding
 void nc_argmax_f32(const float* logits, int V, int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
+// The greedy draft and how sure the head is of it: out[0] = the argmax (as nc_argmax_f32), out[1] = its softmax probability (fp32 bits).
+// scratch: 3 x 32 floats.
+void nc_draft_top1_f32(const float* logits, int V, int32_t* out, float* scratch, cudaStream_t stream);
 void nc_sample_gumbel_f32(const float* logits, int V, float temp, float min_p, uint64_t seed,
                           int32_t* d_out_id, float* d_out_val, cudaStream_t stream);
 void nc_filter_logits_f32(const float* logits, int V, float temp, float min_p,

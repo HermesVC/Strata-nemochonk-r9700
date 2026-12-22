@@ -146,9 +146,8 @@ void print_usage() {
         "  --split B              Block split index for 2-GPU pipeline (default: auto=21)\n"
         "  --ctx N                Max KV context length (default: 8192)\n"
         "  --chunk N              Prefill chunk size (default: 0 = auto 256..4096)\n"
-        "  --prompt-super N       Chunks of a long prompt that go through a layer together, 1..16 (default 3): each expert the VRAM"
-        " cache lacks\n"
-        "                         is copied once for all of them (RDNA4 prompt passes; ~180 MB of VRAM per chunk more at 4096)\n"
+        "  --prompt-super N       Chunks of a long prompt that go through a layer together, 1..16 (default 3): an expert the\n"
+        "                         VRAM cache lacks is copied once for all of them (RDNA4; ~180 MB of VRAM per chunk more at 4096)\n"
         "  --vram-experts-gb F    Cap VRAM expert cache per GPU in GiB (-1 = auto fill)\n"
         "  --vram-reserve-gb F    VRAM headroom per GPU in GiB (default: 0.375)\n"
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
@@ -172,7 +171,7 @@ void print_usage() {
         "  --mtp-depth K          MTP draft depth 1..5 (default: 3)\n"
         "  --mtp-adaptive 0|1     Adapt the MTP draft depth per step (default: 1; how: --mtp-policy)\n"
         "  --mtp-policy cost|threshold  Adaptive depth: the most expected tokens per ms from measured step times and\n"
-        "                         per-position acceptance (cost; default on RDNA4) or acceptance-EMA thresholds\n"
+        "                         the MTP head's own probability of each draft (cost; default on RDNA4) or acceptance-EMA thresholds\n"
         "                         (threshold; default elsewhere). The depth follows timing, so two runs can round\n"
         "                         differently at a near-tie: pin threshold or --mtp-adaptive 0 for output comparisons\n"
         "  --mtp-sample 0|1       Use MTP drafts for --temp > 0 too, via exact speculative sampling (default: 1)\n"
@@ -528,6 +527,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 const double pp_tps = (cur_pp_ms > 1e-6) ? ((double)off * 1000.0 / cur_pp_ms) : 0.0;
                 std::printf("PP %d %zu %.2f %.2f\n", reused + off, ids.size(), cur_pp_ms, pp_tps);
                 std::fflush(stdout);
+            }
+            if (!prefill_err && !eng.wait_idle(err)) {   // a stopped or output-less prompt leaves its last pass running
+                std::printf("ERR %s\n", err.c_str());
+                std::fflush(stdout);
+                prefill_err = true;
             }
             if (prefill_err) continue;
 
