@@ -60,9 +60,12 @@ The rule of this work: nothing beyond floating-point rounding. What was checked:
 | medical text in a chat prompt | 5.1e-2 | 5.4e-2 | +0.3e-2 [-1.3, +2.1]e-2 | 5.8e-2 | 483 / 479 |
 
   The two builds are as far from each other as each is from the reference, and a single run of either build moves between 4.9 and 6.9e-4 on the
-  README when only the split of experts between GPU and CPU changes: that is rounding, not a biased kernel. **Open:** the top-1 count is lower by 2, 2 and 4
+  README when only the split of experts between GPU and CPU changes: that is rounding, not a biased kernel. The top-1 count is lower by 2, 2 and 4
   of 512 on the three texts (README [-4.0, -0.3], the others include 0). On the README all of these are near-ties (the reference's two best tokens within
-  0.26 logits). Eight more runs that would settle it were prepared but not made.
+  0.26 logits). **Eight more runs on 2026-12-25** (code and medical text, both builds, all missing experts on the CPU or on the GPU; three runs per build with the
+  ones above): code 503.3 old / 503.0 new [-3, +2], KL 17.0 / 16.1e-4 [-2.4, +0.7]; medical 485.7 / 481.3 [-11.0, +2.7], KL 4.6 / 5.3e-2 [-0.1, +1.6]e-2; the loss on the
+  real next token is the same (2.637 / 2.636 and 5.785 / 5.784). Both intervals include zero, so no loss is shown; on the medical text, where the model
+  itself is unsure, the runs scatter too much to exclude a small one.
 - **Reproducible prompts:** the expert sums are fixed-point and the top-k is ordered, so two runs of a prompt give the same bytes, whatever the number of
   expert slots and with 1 or 3 chunks per layer (final states and MTP keys compared). The old engine did not repeat itself.
 - **At depth, where no reference exists:** the loss on the text's real next tokens and the KL between builds, over the last 4095 positions.
