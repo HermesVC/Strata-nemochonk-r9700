@@ -121,8 +121,9 @@ build-up-hip\strata-nemochonk.exe --model <official-safetensors-dir> ^
 
 The launch flags are the measured daily configuration, including lossy
 `--kv q8`; see the [Windows R9700 report](benchmarks/2026-12-21-nemochonk-nano-r9700-windows.md)
-for evidence limits and [prefill round 2](benchmarks/2026-12-22-nemochonk-nano-r9700-prefill.md)
-for the current prompt and decode speeds. Do not commit credentials, raw prompts, model outputs, or
+for evidence limits, [prefill round 2](benchmarks/2026-12-22-nemochonk-nano-r9700-prefill.md)
+for the prompt and decode speeds, and [deep contexts](benchmarks/2026-12-25-nemochonk-nano-r9700-deep-context.md)
+for what lies past 426K tokens. Do not commit credentials, raw prompts, model outputs, or
 weights. Review the official model license before redistribution.
 
 ### How prompts run on RDNA4

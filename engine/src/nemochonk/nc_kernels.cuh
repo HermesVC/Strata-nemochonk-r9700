@@ -306,11 +306,11 @@ void nc_dsa_indexer_topk(const __nv_bfloat16* q_idx, const __nv_bfloat16* w_idx,
                          int pos_start, int T, int idx_heads, int idx_dim, int topk,
                          cudaStream_t stream, uint32_t* topk_scratch = nullptr,
                          bool use_tc = false,
-                         int impl = -1,    // -1: NC_IDX_KERNEL (prompt chunks on RDNA4 WMMA unless "scalar"), 0 scalar, 1 WMMA
+                         int impl = -1,    // -1: on RDNA4 WMMA for prompt chunks (NC_IDX_KERNEL=scalar: not) and the window kernel for T 2..15; 0 scalar, 1 WMMA
                          void* cand = nullptr);   // per-row candidate scratch of nc_dsa_radix_topk_rows
 
 // The same selection for prompt chunks over a long cache (nc_dsa_filter_applies: RDNA4) by candidate lists instead of full score rows: the
-// keys of nc_dsa_indexer_topk with the ordered top-k.  scratch holds as many rows as fit (~50 KB + keys / 4 bytes each, at least 8);
+// keys of nc_dsa_indexer_topk with the ordered top-k.  scratch holds as many rows as fit (~50 KB + keys / 4 bytes each, at least 12);
 // list_lengths (tests; host memory, T entries): candidates per row.
 bool nc_dsa_filter_applies(int pos_start, int T, int idx_heads, int idx_dim, int topk);
 int nc_dsa_filter_list_cap();   // candidates a row's list holds; a row with more, or with fewer than topk, is scored again on its own

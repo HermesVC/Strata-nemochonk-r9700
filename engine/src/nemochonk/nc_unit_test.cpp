@@ -3320,16 +3320,16 @@ static bool test_dsa_topk_ordered() {
 // good key.
 static bool test_dsa_topk_filtered() {
     if (!nc_grouped_mxfp4_tc_supported(0)) { std::printf("[SKIP] filtered DSA top-k: not an RDNA4 device\n"); return true; }
-    const int H = 4, D = 128, topk = 2048, T = 300;
+    const int H = 4, D = 128, topk = 2048, T = 302;                              // not a multiple of the filter's 12 queries per wave
     std::mt19937 rng(2024);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     bool ok = true;
-    for (const int kv : {70000, 131072, 300000, 425984, 440000, 600000, 1048576}) {
-        for (int kind = 0; kind < 5; ++kind) {
-            if (kind > 0 && kv != 70000 && kv != 440000) continue;
+    for (const int kv : {70000, 131072, 300000, 425984, 440000, 600000, 2 * 425984 + 3000, 1048576}) {
+        for (int kind = 0; kind < 6; ++kind) {
+            if (kind > 0 && kv != 70000 && kv != 440000 && !(kind <= 2 && kv == 2 * 425984 + 3000)) continue;
             std::vector<uint16_t> q((size_t)T * H * D), w((size_t)T * H), k((size_t)kv * D);
-            for (auto& x : q) x = f32_to_bf16(nd(rng));
-            for (auto& x : w) x = f32_to_bf16(kind == 4 ? nd(rng) : std::fabs(nd(rng)));       // 4: head weights of both signs
+            for (auto& x : q) x = f32_to_bf16(kind == 5 ? std::fabs(nd(rng)) : nd(rng));
+            for (auto& x : w) x = f32_to_bf16(kind == 4 ? nd(rng) : kind == 5 ? -std::fabs(nd(rng)) - 0.1f : std::fabs(nd(rng)));   // 4: head weights of both signs
             std::vector<float> topic(D);
             for (int j = 0; j < kv; ++j) {
                 if (j % 200 == 0) for (auto& x : topic) x = nd(rng);                            // runs of related keys
@@ -3338,6 +3338,7 @@ static bool test_dsa_topk_filtered() {
                     if (kind == 1) x = (float)((d * 37) % 11) - 5.0f;                           // all keys equal
                     if (kind == 2 && j % 50 != 3) x = 0.0f;                                     // few keys with a score at all
                     if (kind == 3) x *= (j % 16 == 0) ? 0.01f : 1.0f;                           // the sampled keys score low
+                    if (kind == 5) x = std::fabs(x);                                            // every score and so every bound negative
                     k[(size_t)j * D + d] = f32_to_bf16(x);
                 }
             }
@@ -3372,7 +3373,8 @@ static bool test_dsa_topk_filtered() {
                                     o[1].begin() + (ptrdiff_t)(t + 1) * topk, std::back_inserter(d));
                 other = std::max(other, d.size());
             }
-            const bool lists_ok = kind == 0 ? redo == 0 : kind == 4 ? redo < T / 10 : redo == T;   // 4: a few overflow (15 of 300 at 440K keys); 1-3: all rows need the fallback
+            const bool lists_ok = kind == 0 || kind == 5 ? redo == 0 : kind == 4 ? redo < T / 6 : redo == T;   // 1-3: every row needs the fallback
+            // 4: at 440K keys the rows with four negative head weights (1 in 16) do: a 16th of their keys ties at score 0
             const bool pass = o[1] == o[2] && other == 0 && lists_ok;
             ok = ok && pass;
             std::printf("[%s] filtered DSA top-k, %d keys, case %d: at most %zu of 2048 keys differ from the dense path, tiles %s; lists of %u..%u, %d of %d rows by "

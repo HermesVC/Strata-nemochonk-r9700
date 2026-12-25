@@ -3049,7 +3049,7 @@ __global__ void k_dsa_radix_topk(const float* __restrict__ scores, int score_str
 }
 
 #if defined(STRATA_USE_HIP)   // its shared memory (61.6 KB) is more than CUDA allows, and it was measured on RDNA4 only
-// The same selection for prompt sub-tiles and decode windows with two reads of the row instead of six, and one answer: the topk
+// The same selection for prompt sub-tiles and decode windows with two reads of the row instead of six (up to six for a row without a list), and one answer: the topk
 // largest scores, ties by the lower key, in ascending key order (k_dsa_radix_topk emits in the order its atomics land, so two runs sum
 // the attention over the kept keys in different orders).  One block of 32 waves per row:
 //   1. a histogram over the keys' top 11 bits finds the bin that holds the topk-th key;
@@ -3117,7 +3117,7 @@ __global__ void __launch_bounds__(kTopkThreads) k_dsa_topk_ordered(const float* 
     __shared__ uint32_t s_wave[32];
     __shared__ uint32_t s_res[4];
 
-    auto each_key = [&](auto&& fn) {     // every key of the row
+    auto each_key = [&](auto&& fn, int lo, int hi) {   // the row's keys lo .. hi - 1; lo: a multiple of 16
         if constexpr (LIST) {
 #if defined(__GFX12__)
             // one wave per 16 keys: the fragments' rows 0..3 are the query's 4 heads, lanes 0..15 get a key each
@@ -3134,7 +3134,7 @@ __global__ void __launch_bounds__(kTopkThreads) k_dsa_topk_ordered(const float* 
             float wv[4];
             #pragma unroll
             for (int h = 0; h < 4; ++h) wv[h] = nc_bf16_to_f32_dev(sc.w[(int64_t)t * 4 + h]) * sc.w_scale;
-            for (int j0 = (tid >> 5) * 16; j0 < kv_len; j0 += (kTopkThreads >> 5) * 16) {
+            for (int j0 = lo + (tid >> 5) * 16; j0 < hi; j0 += (kTopkThreads >> 5) * 16) {
                 const int j = j0 + l16;
                 const short* kr = reinterpret_cast<const short*>(sc.k) + (int64_t)min(j, kv_len - 1) * 128 + half * 8;
                 f8_t acc = rdna4::kZero8;
@@ -3143,29 +3143,29 @@ __global__ void __launch_bounds__(kTopkThreads) k_dsa_topk_ordered(const float* 
                 float total = 0.0f;
                 #pragma unroll
                 for (int h = 0; h < 4; ++h) total = fmaf(wv[h], fmaxf(0.0f, acc[h]), total);
-                if (half == 0 && j < kv_len) fn(float_to_ordered_u32(total), j);
+                if (half == 0 && j < hi) fn(float_to_ordered_u32(total), j);
             }
 #endif
             return;
         }
-        for (int j = tid * 4; j < kv_len; j += 4 * kTopkThreads) {
+        for (int j = lo + tid * 4; j < hi; j += 4 * kTopkThreads) {
             const float4 v = row[j >> 2];
             fn(float_to_ordered_u32(v.x), j);
-            if (j + 1 < kv_len) fn(float_to_ordered_u32(v.y), j + 1);
-            if (j + 2 < kv_len) fn(float_to_ordered_u32(v.z), j + 2);
-            if (j + 3 < kv_len) fn(float_to_ordered_u32(v.w), j + 3);
+            if (j + 1 < hi) fn(float_to_ordered_u32(v.y), j + 1);
+            if (j + 2 < hi) fn(float_to_ordered_u32(v.z), j + 2);
+            if (j + 3 < hi) fn(float_to_ordered_u32(v.w), j + 3);
         }
     };
     int n_list = -1;                     // -1: no list, read the row
     if (LIST && n_cand_in[t] >= (uint32_t)topk && n_cand_in[t] <= (uint32_t)cand_cap) n_list = (int)n_cand_in[t];
-    auto each = [&](auto&& fn) {         // every key that can still matter
-        if (n_list < 0) { each_key(fn); return; }
+    auto each = [&](auto&& fn, int lo, int hi) {   // every key of lo .. hi - 1 that can still matter; a list is read whole
+        if (n_list < 0) { each_key(fn, lo, hi); return; }
         for (int i = tid; i < n_list; i += kTopkThreads) { const uint2 c = list[i]; fn(c.x, (int)c.y); }
     };
     auto histogram = [&](auto&& bin_of) {   // bin_of(key, j): the bin, or < 0 to skip
         s_hist[tid] = 0; s_hist[tid + 1024] = 0;
         __syncthreads();
-        each([&](uint32_t key, int j) { const int b = bin_of(key, j); if (b >= 0) atomicAdd(&s_hist[b], 1u); });
+        each([&](uint32_t key, int j) { const int b = bin_of(key, j); if (b >= 0) atomicAdd(&s_hist[b], 1u); }, 0, kv_len);
         __syncthreads();
     };
 
@@ -3179,7 +3179,7 @@ __global__ void __launch_bounds__(kTopkThreads) k_dsa_topk_ordered(const float* 
         __syncthreads();
         each_key([&](uint32_t key, int j) {
             if ((key >> 21) >= top) list[atomicAdd(&s_res[3], 1u)] = make_uint2(key, (uint32_t)j);
-        });
+        }, 0, kv_len);
         __threadfence_block();
         __syncthreads();
         n_list = (int)n_cand;
@@ -3215,13 +3215,13 @@ __global__ void __launch_bounds__(kTopkThreads) k_dsa_topk_ordered(const float* 
     uint32_t done = 0;                   // kept keys below j0
     #pragma unroll 1
     for (int j0 = 0; j0 < kv_len; j0 += kMapKeys) {
-        const int words = (min(kMapKeys, kv_len - j0) + 31) >> 5;
+        const int j1 = min(kv_len, j0 + kMapKeys), words = (j1 - j0 + 31) >> 5;
         for (int w = tid; w < words; w += kTopkThreads) s_map[w] = 0;
         __syncthreads();
         each([&](uint32_t key, int j) {
-            const uint32_t b = (uint32_t)(j - j0);
-            if (b < (uint32_t)kMapKeys && (key > thresh || (key == thresh && j < tie_end))) atomicOr(&s_map[b >> 5], 1u << (b & 31));
-        });
+            const int b = j - j0;
+            if (j >= j0 && j < j1 && (key > thresh || (key == thresh && j < tie_end))) atomicOr(&s_map[b >> 5], 1u << (b & 31));
+        }, j0, j1);
         __syncthreads();
         const int per = (words + kTopkThreads - 1) / kTopkThreads, w0 = tid * per, w1 = min(words, w0 + per);
         uint32_t mine = 0;
@@ -3284,7 +3284,7 @@ __global__ void __launch_bounds__(kTopkThreads) k_dsa_sample_bound(const float* 
 
 // One wave = 12 queries (row tiles of 4) x nsub tiles of 16 keys, the arithmetic of k_dsa_indexer_scores_wmma without its shared-memory staging.
 // FILTER false: scores of the keys 0, step, 2 step, ... into sample; true: all keys, those at or above the row's bound into its list.
-constexpr int kIdxFilterTiles = 3;           // row tiles per wave: 4 spill registers
+constexpr int kIdxFilterTiles = 3;           // row tiles per wave; with 4 the compiler spills registers
 template <bool FILTER>
 __global__ void __launch_bounds__(32) k_dsa_scores_filter(const __nv_bfloat16* __restrict__ q_idx, const __nv_bfloat16* __restrict__ w_idx,
                                                           const __nv_bfloat16* __restrict__ idx_k_cache, float* __restrict__ sample, int sample_stride,
@@ -3342,18 +3342,17 @@ __global__ void __launch_bounds__(32) k_dsa_scores_filter(const __nv_bfloat16* _
                 #pragma unroll
                 for (int which = 0; which < 2; ++which) {
                     const float w = wv[rt][4 * which + h], x = fmaxf(0.0f, acc[4 * which + h]);
-                    tot[which] = (h == 0) ? w * x : fmaf(w, x, tot[which]);
+                    tot[which] = fmaf(w, x, h == 0 ? 0.0f : tot[which]);
                 }
             }
-            // almost every tile ends here; which keys a query may see is checked for the others only
-            if (FILTER && __builtin_amdgcn_ballot_w32(tot[0] >= bnd[rt][0]) == 0u && __builtin_amdgcn_ballot_w32(tot[1] >= bnd[rt][1]) == 0u) continue;
+            // at depth most tiles end here; which keys a query may see is checked for the others only
+            if (FILTER && __builtin_amdgcn_ballot_w32(tot[0] >= bnd[rt][0] || tot[1] >= bnd[rt][1]) == 0u) continue;
             #pragma unroll
             for (int which = 0; which < 2; ++which) {
                 const int t = t0 + 4 * rt + 2 * khalf + which;
                 const bool valid = t < T && j <= pos_start + t;
-                const float score = tot[which] + 0.0f;            // -0 -> +0, as the other scorers have it
                 if constexpr (!FILTER) {
-                    if (valid) sample[(int64_t)t * sample_stride + j / STEP] = score;
+                    if (valid) sample[(int64_t)t * sample_stride + j / STEP] = tot[which];
                 } else {
                     const bool keep = valid && tot[which] >= bnd[rt][which];
                     const uint32_t mask = __builtin_amdgcn_ballot_w32(keep);
@@ -3364,7 +3363,7 @@ __global__ void __launch_bounds__(32) k_dsa_scores_filter(const __nv_bfloat16* _
                     if (half != 0u && l16 == 0) base = atomicAdd(&n_cand[t], (uint32_t)__popc(half));
                     base = __shfl_sync(0xFFFFFFFFu, base, 16 * khalf);
                     const uint32_t at = base + (uint32_t)__popc(half & ((1u << l16) - 1u));
-                    if (keep && at < (uint32_t)kIdxFilterCand) cand[(int64_t)t * kIdxFilterCand + at] = make_uint2(float_to_ordered_u32(score), (uint32_t)j);
+                    if (keep && at < (uint32_t)kIdxFilterCand) cand[(int64_t)t * kIdxFilterCand + at] = make_uint2(float_to_ordered_u32(tot[which]), (uint32_t)j);
                 }
             }
         }

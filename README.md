@@ -2,12 +2,13 @@
 > A fork of Strata's NemoChonk engine work (PR #10138 and the HIP port), branched from Strata's
 > `feat/nemochonk-nano-95b` history (merge `baf8bbfc0`), not from the current `main`. It runs the **official weights as
 > released** (BF16 dense + MXFP4 experts, no requantization) on one 32 GB R9700 with 72 GB of RAM: prompts at ~5000 tok/s
-> (131K tokens in 26 s, 299K in 60 s), decode at ~89-112 tok/s in short chats and ~75 tok/s at ~500K. Quality is measured, not
+> (131K tokens in 26 s, 299K in 60 s, 520K in 108 s), decode at ~89-112 tok/s in short chats and ~61-74 tok/s at 450-575K. Quality is measured, not
 > eyeballed: logits vs a float32 reference (mean KL 5.1e-4 on the prompt path, 5.9e-4 on the decode path), a 500K-token needle
-> test (38/38), the chat prompt token-for-token equal to Mistral's own encoder (mistral_common), and the 8-bit KV cache inside the engine's own noise band at 131K/299K.
+> test (38/38; to 590K: 37/38), the chat prompt token-for-token equal to Mistral's own encoder (mistral_common), and the 8-bit KV cache inside the engine's own noise band at 131K/299K.
 >
 > - Results, configuration and evidence limits: [docs/benchmarks/2026-12-21-nemochonk-nano-r9700-windows.md](docs/benchmarks/2026-12-21-nemochonk-nano-r9700-windows.md);
->   current speeds, what changed and what is still open: [docs/benchmarks/2026-12-22-nemochonk-nano-r9700-prefill.md](docs/benchmarks/2026-12-22-nemochonk-nano-r9700-prefill.md)
+>   current speeds, what changed and what is still open: [docs/benchmarks/2026-12-22-nemochonk-nano-r9700-prefill.md](docs/benchmarks/2026-12-22-nemochonk-nano-r9700-prefill.md);
+>   contexts past 426K: [docs/benchmarks/2026-12-25-nemochonk-nano-r9700-deep-context.md](docs/benchmarks/2026-12-25-nemochonk-nano-r9700-deep-context.md)
 > - Build and run on Windows / R9700: [docs/NEMOCHONK.md](docs/NEMOCHONK.md#agent-installation--windows--radeon-ai-pro-r9700)
 > - Exactness tests: `engine/src/nemochonk/tests/` and `terminal/serve/test_nemochonk_*.py` (set `FAKE_NC_TEKKEN` to the
 >   model's `tekken.json`; without it they are skipped)
