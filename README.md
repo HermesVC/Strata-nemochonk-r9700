@@ -1,4 +1,7 @@
 > **This fork: Mistral 5 Nano (NemoChonk-Nano-95B-A7B) on a single Radeon AI PRO R9700, Windows.**
+>
+> **This fork is a reference, not a separate product. If upstream [Strata](https://github.com/Niko1221/Strata) adopts these kernels, use Strata. Anyone is welcome to take the code (MIT).**
+>
 > A fork of Strata's NemoChonk engine work (PR #10138 and the HIP port), branched from Strata's
 > `feat/nemochonk-nano-95b` history (merge `baf8bbfc0`), not from the current `main`. It runs the **official weights as
 > released** (BF16 dense + MXFP4 experts, no requantization) on one 32 GB R9700 with 72 GB of RAM.
