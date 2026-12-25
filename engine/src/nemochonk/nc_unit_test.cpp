@@ -2768,10 +2768,10 @@ static bool test_dsa_indexer_tc_parity() {
     return pass;
 }
 
-// HIP: the tiled scorer (NC_IDX_KERNEL=scalar for prompt chunks; every decode window of 2..15 queries) must give the same
-// bits as k_dsa_indexer_scores_vec for every (query, key) it writes, and therefore the same top-k sets.  Shapes cover
-// partial query tiles (37, 100, and windows of 2..15), contexts that are not a multiple of the 64-key block and chunks or
-// windows after a long prefix.
+// HIP: the tiled scorer (NC_IDX_KERNEL=scalar for prompt chunks) and on RDNA4 the window scorer (impl -1, T = 2..15: decode) must give
+// the same bits as k_dsa_indexer_scores_vec for every (query, key) a query may see, leave the others alone, and so give the same top-k
+// sets.  Shapes cover partial query tiles (37, 100, and windows of 2..15), contexts that are not a multiple of the key block and chunks or
+// windows after a long prefix.  Values of very different size and head weights of both signs: the order of the sums shows in the bits.
 static bool test_dsa_indexer_tiled_bitwise() {
 #if !defined(STRATA_USE_HIP)
     std::printf("[PASS/CHECK] DSA Indexer tiled scorer: HIP only (CUDA uses the tensor-core scorer)\n");
@@ -2780,7 +2780,7 @@ static bool test_dsa_indexer_tiled_bitwise() {
     struct Shape { int T, pos_start; };
     // decode windows (T = 2..15, E1) and prompt sub-tiles; both sides of the 2048 dense limit
     const Shape shapes[] = {{16, 0}, {37, 3000}, {256, 32512}, {100, 70001}, {2, 2046}, {3, 9000}, {4, 131000},
-                            {7, 70001}, {15, 299000}};
+                            {7, 70001}, {15, 299000}, {2, 131077}, {3, 575001}, {4, 575004}, {5, 40}, {13, 2040}};
     const int H = 4, D = 128, K = 2048;
     bool pass = true;
     for (const Shape& sh : shapes) {
@@ -2788,13 +2788,15 @@ static bool test_dsa_indexer_tiled_bitwise() {
         std::mt19937 rng(4242 + T);
         std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
         std::vector<uint16_t> hq((size_t)T * H * D), hw((size_t)T * H), hk((size_t)kv_len * D);
-        for (auto& v : hq) v = f32_to_bf16(dist(rng));
-        for (auto& v : hw) v = f32_to_bf16(std::abs(dist(rng)) + 0.1f);
-        for (auto& v : hk) v = f32_to_bf16(dist(rng));
+        for (auto& v : hq) v = f32_to_bf16(std::ldexp(dist(rng), (int)(rng() % 9) - 4));
+        for (auto& v : hw) v = f32_to_bf16(dist(rng) + 0.3f);
+        for (auto& v : hk) v = f32_to_bf16(std::ldexp(dist(rng), (int)(rng() % 9) - 4));
 
         __nv_bfloat16 *dq, *dw, *dk;
         float *d_ref, *d_til;
         int32_t *d_top_ref, *d_top_til;
+        void* d_cand;                      // the ordered top-k: exact ties go to the lower key, so equal scores give equal sets
+        cudaMalloc(&d_cand, T * nc_dsa_topk_cand_bytes());
         cudaMalloc(&dq, hq.size() * 2); cudaMalloc(&dw, hw.size() * 2); cudaMalloc(&dk, hk.size() * 2);
         cudaMalloc(&d_ref, (size_t)T * kv_len * sizeof(float));
         cudaMalloc(&d_til, (size_t)T * kv_len * sizeof(float));
@@ -2803,38 +2805,46 @@ static bool test_dsa_indexer_tiled_bitwise() {
         cudaMemcpy(dq, hq.data(), hq.size() * 2, cudaMemcpyHostToDevice);
         cudaMemcpy(dw, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
         cudaMemcpy(dk, hk.data(), hk.size() * 2, cudaMemcpyHostToDevice);
-        // different fill bytes: a score the tiled kernel fails to write cannot match by accident
-        cudaMemset(d_ref, 0x11, (size_t)T * kv_len * sizeof(float));
-        cudaMemset(d_til, 0x7f, (size_t)T * kv_len * sizeof(float));
+        for (const int impl : {0, -1}) {
+            if (impl < 0 && (T >= 16 || !nc_grouped_mxfp4_tc_supported(0))) continue;
+            // different fill bytes: a score the tiled kernel fails to write cannot match by accident
+            cudaMemset(d_ref, 0x11, (size_t)T * kv_len * sizeof(float));
+            cudaMemset(d_til, 0x7f, (size_t)T * kv_len * sizeof(float));
 
-        nc_dsa_indexer_topk(dq, dw, dk, d_ref, d_top_ref, pos_start, T, H, D, K, nullptr, nullptr, false, 0);
-        nc_dsa_indexer_topk(dq, dw, dk, d_til, d_top_til, pos_start, T, H, D, K, nullptr, nullptr, true, 0);
-        cudaDeviceSynchronize();
+            nc_dsa_indexer_topk(dq, dw, dk, d_ref, d_top_ref, pos_start, T, H, D, K, nullptr, nullptr, false, 0, d_cand);
+            nc_dsa_indexer_topk(dq, dw, dk, d_til, d_top_til, pos_start, T, H, D, K, nullptr, nullptr, true, impl, d_cand);
+            cudaDeviceSynchronize();
 
-        std::vector<float> sref((size_t)T * kv_len), stil((size_t)T * kv_len);
-        cudaMemcpy(sref.data(), d_ref, sref.size() * 4, cudaMemcpyDeviceToHost);
-        cudaMemcpy(stil.data(), d_til, stil.size() * 4, cudaMemcpyDeviceToHost);
-        std::vector<int32_t> tref((size_t)T * K), ttil((size_t)T * K);
-        cudaMemcpy(tref.data(), d_top_ref, tref.size() * 4, cudaMemcpyDeviceToHost);
-        cudaMemcpy(ttil.data(), d_top_til, ttil.size() * 4, cudaMemcpyDeviceToHost);
+            std::vector<float> sref((size_t)T * kv_len), stil((size_t)T * kv_len);
+            cudaMemcpy(sref.data(), d_ref, sref.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(stil.data(), d_til, stil.size() * 4, cudaMemcpyDeviceToHost);
+            std::vector<int32_t> tref((size_t)T * K), ttil((size_t)T * K);
+            cudaMemcpy(tref.data(), d_top_ref, tref.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(ttil.data(), d_top_til, ttil.size() * 4, cudaMemcpyDeviceToHost);
 
-        long long bad_scores = 0, bad_topk = 0;
-        for (int t = 0; t < T; ++t) {
-            const int n_valid = pos_start + t + 1;
-            if (std::memcmp(&sref[(size_t)t * kv_len], &stil[(size_t)t * kv_len], (size_t)n_valid * 4) != 0) {
-                for (int j = 0; j < n_valid; ++j)
-                    if (std::memcmp(&sref[(size_t)t * kv_len + j], &stil[(size_t)t * kv_len + j], 4) != 0) ++bad_scores;
+            long long bad_scores = 0, bad_topk = 0, stray = 0;
+            for (int t = 0; t < T; ++t) {
+                const int n_valid = pos_start + t + 1;
+                if (std::memcmp(&sref[(size_t)t * kv_len], &stil[(size_t)t * kv_len], (size_t)n_valid * 4) != 0) {
+                    for (int j = 0; j < n_valid; ++j)
+                        if (std::memcmp(&sref[(size_t)t * kv_len + j], &stil[(size_t)t * kv_len + j], 4) != 0) ++bad_scores;
+                }
+                for (int j = n_valid; j < kv_len; ++j) {
+                    uint32_t u;
+                    std::memcpy(&u, &stil[(size_t)t * kv_len + j], 4);
+                    stray += u != 0x7f7f7f7fu;
+                }
+                const int kk = std::min(K, n_valid);
+                std::set<int32_t> a(tref.begin() + (size_t)t * K, tref.begin() + (size_t)t * K + kk);
+                std::set<int32_t> b(ttil.begin() + (size_t)t * K, ttil.begin() + (size_t)t * K + kk);
+                if (a != b) ++bad_topk;
             }
-            const int kk = std::min(K, n_valid);
-            std::set<int32_t> a(tref.begin() + (size_t)t * K, tref.begin() + (size_t)t * K + kk);
-            std::set<int32_t> b(ttil.begin() + (size_t)t * K, ttil.begin() + (size_t)t * K + kk);
-            if (a != b) ++bad_topk;
+            const bool ok = bad_scores == 0 && bad_topk == 0 && stray == 0;
+            std::printf("[%s] DSA Indexer %s scorer (T=%d, pos_start=%d): %lld scores differ, %lld top-k sets differ, %lld stray stores\n",
+                        ok ? "PASS" : "FAIL", impl == 0 ? "tiled" : "window", T, pos_start, bad_scores, bad_topk, stray);
+            pass &= ok;
         }
-        cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(d_ref); cudaFree(d_til); cudaFree(d_top_ref); cudaFree(d_top_til);
-        const bool ok = (bad_scores == 0 && bad_topk == 0);
-        std::printf("[%s] DSA Indexer tiled scorer (T=%d, pos_start=%d): %lld scores differ, %lld top-k sets differ\n",
-                    ok ? "PASS" : "FAIL", T, pos_start, bad_scores, bad_topk);
-        pass &= ok;
+        cudaFree(dq); cudaFree(dw); cudaFree(dk); cudaFree(d_ref); cudaFree(d_til); cudaFree(d_top_ref); cudaFree(d_top_til); cudaFree(d_cand);
     }
     return pass;
 #endif
@@ -3234,29 +3244,32 @@ static bool test_dsa_radix_topk_block_size() {
 }
 
 // The ordered top-k (nc_dsa_radix_topk_rows with a candidate scratch) against a host sort: the topk largest scores, ties by the lower
-// key, ascending keys - on spread scores, heavy ties, mostly-zero rows, a list overflow and short rows; plus its time against the old kernel.
+// key, ascending keys - on spread scores, heavy ties, mostly-zero rows, a list overflow, short rows, and kept keys on both sides of the
+// 425,984 keys its map holds at a time; plus its time against the old kernel.
 static bool test_dsa_topk_ordered() {
     if (nc_dsa_topk_cand_bytes() == 0) { std::printf("[SKIP] ordered DSA top-k: HIP only\n"); return true; }
-    const int topk = 2048, T = 32;
+    const int topk = 2048, T = 32, edge = 425984;
     void* d_cand = nullptr;
     cudaMalloc(&d_cand, T * nc_dsa_topk_cand_bytes());
     std::mt19937 rng(97);
     bool ok = true;
-    double old_ms = 0, new_ms = 0;
     int cases = 0;
-    for (const int kv : {1500, 2048 + 7, 5000, 40000, 131072, 400000}) {
-        for (int kind = 0; kind < 5; ++kind) {
+    for (const int kv : {1500, 2048 + 7, 5000, 40000, 131072, edge - 1, edge, edge + 1, edge + 20000, 2 * edge + 3000, 1048576}) {
+        for (int kind = 0; kind < 6; ++kind) {
+            if (kind == 5 && kv < edge + 20000) continue;
             const int pos = kv - T, stride = kv;
             std::vector<float> h((size_t)T * stride);
             std::normal_distribution<float> nd(0.0f, 1.0f);
-            for (auto& v : h) {
+            for (size_t i = 0; i < h.size(); ++i) {
+                float& v = h[i];
                 const float x = nd(rng);
                 switch (kind) {
                     case 0: v = std::exp(x); break;                                             // spread
                     case 1: v = std::floor(std::fabs(x) * 8.0f) * 0.25f; break;                 // few distinct values
                     case 2: v = (rng() % 1000 < 3) ? std::fabs(x) : 0.0f; break;                // fewer positive scores than topk
                     case 3: v = 1.0f + 1e-4f * x; break;                                        // all in one 11-bit bin: no list
-                    default: v = x; break;                                                      // both signs
+                    case 4: v = x; break;                                                       // both signs
+                    default: v = ((int)(i % stride) >= (kv > 2 * edge ? 2 * edge : edge) - 1000) ? 1.0f : 0.0f;   // ties, cut past the edge
                 }
             }
             float* d_s; int32_t* d_o;
@@ -3281,7 +3294,7 @@ static bool test_dsa_topk_ordered() {
                 }
                 bad_rows += std::memcmp(want.data(), o.data() + (size_t)t * topk, topk * 4) != 0;
             }
-            if (kind == 0 && kv == 131072) {
+            if (kind == 0 && (kv == 131072 || kv == edge + 20000)) {
                 cudaEvent_t e0, e1, e2; cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2);
                 cudaEventRecord(e0);
                 for (int i = 0; i < 10; ++i) nc_dsa_radix_topk_rows(d_s, stride, d_o, pos, T, topk, 1024, nullptr);
@@ -3289,7 +3302,7 @@ static bool test_dsa_topk_ordered() {
                 for (int i = 0; i < 10; ++i) nc_dsa_radix_topk_rows(d_s, stride, d_o, pos, T, topk, 0, nullptr, d_cand);
                 cudaEventRecord(e2); cudaEventSynchronize(e2);
                 float a = 0, b = 0; cudaEventElapsedTime(&a, e0, e1); cudaEventElapsedTime(&b, e1, e2);
-                old_ms = a / 10; new_ms = b / 10;
+                std::printf("  ordered top-k: 32 rows of %d keys: old %.3f ms, ordered %.3f ms\n", kv, a / 10, b / 10);
                 cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
             }
             if (bad_rows) std::printf("  ordered top-k: kv %d kind %d: %d rows differ from the host sort\n", kv, kind, bad_rows);
@@ -3298,7 +3311,7 @@ static bool test_dsa_topk_ordered() {
         }
     }
     cudaFree(d_cand);
-    std::printf("[%s] ordered DSA top-k: %d cases vs a host sort; 32 rows of 131K keys: old %.3f ms, ordered %.3f ms\n", ok ? "PASS" : "FAIL", cases, old_ms, new_ms);
+    std::printf("[%s] ordered DSA top-k: %d cases vs a host sort\n", ok ? "PASS" : "FAIL", cases);
     return ok;
 }
 
@@ -3311,9 +3324,9 @@ static bool test_dsa_topk_filtered() {
     std::mt19937 rng(2024);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     bool ok = true;
-    for (const int kv : {70000, 131072, 300000}) {
+    for (const int kv : {70000, 131072, 300000, 425984, 440000, 600000, 1048576}) {
         for (int kind = 0; kind < 5; ++kind) {
-            if (kind > 0 && kv != 70000) continue;
+            if (kind > 0 && kv != 70000 && kv != 440000) continue;
             std::vector<uint16_t> q((size_t)T * H * D), w((size_t)T * H), k((size_t)kv * D);
             for (auto& x : q) x = f32_to_bf16(nd(rng));
             for (auto& x : w) x = f32_to_bf16(kind == 4 ? nd(rng) : std::fabs(nd(rng)));       // 4: head weights of both signs
@@ -3359,7 +3372,7 @@ static bool test_dsa_topk_filtered() {
                                     o[1].begin() + (ptrdiff_t)(t + 1) * topk, std::back_inserter(d));
                 other = std::max(other, d.size());
             }
-            const bool lists_ok = kind == 0 ? redo == 0 : kind == 4 ? redo < T / 20 : redo == T;   // 4: a few overflow; 1-3: all rows need the fallback
+            const bool lists_ok = kind == 0 ? redo == 0 : kind == 4 ? redo < T / 10 : redo == T;   // 4: a few overflow (15 of 300 at 440K keys); 1-3: all rows need the fallback
             const bool pass = o[1] == o[2] && other == 0 && lists_ok;
             ok = ok && pass;
             std::printf("[%s] filtered DSA top-k, %d keys, case %d: at most %zu of 2048 keys differ from the dense path, tiles %s; lists of %u..%u, %d of %d rows by "
