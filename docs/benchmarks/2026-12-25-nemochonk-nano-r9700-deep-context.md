@@ -49,6 +49,17 @@ What still grows with depth is the indexer itself (29 % of a chunk at 550K befor
   The new build is as close to the old one as the old one is to itself. It also repeats itself: two builds of the new code gave equal bytes at 520K.
 - **Needle test, eight turns of 72K tokens up to 590,431:** 37 of 38, every question past 426K right. The miss is the two-hop question L2 in turn 2, at 147K;
   the previous build gives the same wrong answer to the same prompt.
+- **Against the reference, larger sample** (2026-12-24, build of 2026-12-22, BF16 KV cache): the released checkpoint in float32/64 on an 8192-token window of agent sessions, a
+  Russian chat and code; 3328 tokens the model wrote itself are scored, 95 % block bootstrap. Text the model did not write (tool results, user messages) is left out: no build predicts it
+  steadily, and it would dominate the mean.
+
+| | KL, prompt path | KL, decode path | same top token, prompt / decode |
+| --- | ---: | ---: | ---: |
+| build of 2026-12-22 | 0.0018 [0.0014, 0.0022] | 0.0016 [0.0013, 0.0019] | 98.38 / 98.41 % |
+| first build of 2026-12-18, before these kernels | 0.0017 | 0.0018 | 98.11 / 98.62 % |
+
+  The speed gained since then cost no measurable quality. Of the 1439 tokens the reference gives at least 90 %, none changed. Not repeated on the build of this report, whose
+  prompt output is the same bytes at 131K and 299K.
 - Unit tests: 164 checks. The top-k against a host sort at 425,983 / 425,984 / 425,985 / 445,984 / 854,968 / 1,048,576 keys with ties cut across the border of a part;
   the filter against the dense path at the same depths with missing and overflowed lists and negative bounds; the window scorer bit for bit against the
   per-query kernel for windows of 2-15 tokens up to 575K keys.

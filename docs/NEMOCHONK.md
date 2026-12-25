@@ -114,7 +114,7 @@ Run with an operator-supplied model directory:
 ```bat
 build-up-hip\strata-nemochonk.exe --model <official-safetensors-dir> ^
   --host 127.0.0.1 --port 8095 --served-model-name nemochonk-nano ^
-  --ctx 400000 --kv q8 --chunk 4096 --elastic 1 ^
+  --ctx 600000 --kv q8 --chunk 4096 --elastic 1 ^
   --mtp 1 --mtp-depth 3 --mtp-adaptive 1 --cpu-threads 6 ^
   --vram-reserve-gb 1.0 --mtp-draft-vocab 65536
 ```

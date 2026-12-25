@@ -1,13 +1,24 @@
 > **This fork: Mistral 5 Nano (NemoChonk-Nano-95B-A7B) on a single Radeon AI PRO R9700, Windows.**
 > A fork of Strata's NemoChonk engine work (PR #10138 and the HIP port), branched from Strata's
 > `feat/nemochonk-nano-95b` history (merge `baf8bbfc0`), not from the current `main`. It runs the **official weights as
-> released** (BF16 dense + MXFP4 experts, no requantization) on one 32 GB R9700 with 72 GB of RAM: prompts at ~5000 tok/s
-> (131K tokens in 26 s, 299K in 60 s, 520K in 108 s), decode at ~89-112 tok/s in short chats and ~61-74 tok/s at 450-575K. Quality is measured, not
-> eyeballed: logits vs a float32 reference (mean KL 5.1e-4 on the prompt path, 5.9e-4 on the decode path), a 500K-token needle
-> test (38/38; to 590K: 37/38), the chat prompt token-for-token equal to Mistral's own encoder (mistral_common), and the 8-bit KV cache inside the engine's own noise band at 131K/299K.
+> released** (BF16 dense + MXFP4 experts, no requantization) on one 32 GB R9700 with 72 GB of RAM.
+>
+> | Speed (one PC; short chats measured 2026-12-22, the rest 2026-12-25) | |
+> | --- | --- |
+> | Reading a prompt | ~5000 tok/s: 131K tokens in 26 s, 299K in 60 s, 520K in 108 s |
+> | 1.5K new tokens on top of 572K | 0.85 s |
+> | Generation, short greedy chats with drafts | 112 tok/s English, 103 code, 89 Russian |
+> | Generation deep in a context (Russian reasoning / code) | 72 / 71 tok/s at 297K, 64 / 74 at 447K, 61 / 69 at 572K |
+>
+> | Quality | |
+> | --- | --- |
+> | Against a float32/64 reference, 3328 tokens the model wrote itself (BF16 KV cache, build of 2026-12-22) | mean KL 0.0018 on the prompt path, 0.0016 on the decode path; same top token 98.4 % |
+> | Needle test, facts planted over 8 turns | 38/38 to 496K tokens, 37/38 to 590K |
+> | Chat prompt | token for token what Mistral's own encoder (mistral_common) makes |
+> | 8-bit KV cache | inside the engine's own noise band at 131K and 299K; not compared deeper |
 >
 > - Results, configuration and evidence limits: [docs/benchmarks/2026-12-21-nemochonk-nano-r9700-windows.md](docs/benchmarks/2026-12-21-nemochonk-nano-r9700-windows.md);
->   current speeds, what changed and what is still open: [docs/benchmarks/2026-12-22-nemochonk-nano-r9700-prefill.md](docs/benchmarks/2026-12-22-nemochonk-nano-r9700-prefill.md);
+>   how prompts became ~3x faster, checks against the reference: [docs/benchmarks/2026-12-22-nemochonk-nano-r9700-prefill.md](docs/benchmarks/2026-12-22-nemochonk-nano-r9700-prefill.md);
 >   contexts past 426K: [docs/benchmarks/2026-12-25-nemochonk-nano-r9700-deep-context.md](docs/benchmarks/2026-12-25-nemochonk-nano-r9700-deep-context.md)
 > - Build and run on Windows / R9700: [docs/NEMOCHONK.md](docs/NEMOCHONK.md#agent-installation--windows--radeon-ai-pro-r9700)
 > - Exactness tests: `engine/src/nemochonk/tests/` and `terminal/serve/test_nemochonk_*.py` (set `FAKE_NC_TEKKEN` to the
