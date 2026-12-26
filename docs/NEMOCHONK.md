@@ -151,7 +151,13 @@ Switches for comparisons and bug hunts, all optional: `--prompt-super 1`; enviro
 
 ### Vision pictures
 
-Pass the official weights directory with `--vision-dir DIR`. `--image PATH` attaches a picture to `--chat`; `--encode-image PATH --encode-out FILE` writes raw BF16 rows without loading the language model. Pictures are supported through Strata's `--serve` protocol. Pictures in assistant messages are refused, and the bare `--port` HTTP server rejects image parts rather than reading them.
+`--vision-dir DIR` names the folder with the official weights (`params.json`, `consolidated*.safetensors`; 276 BF16 tensors are used, the language model may be a GGUF). In Strata's serve, add it to the run config's `args`; the engine then reports `images=1`, and pictures are read in user messages and in tool results (OpenAI `image_url`, Anthropic `image`).
+
+- Tokens, sizes and the resize are mistral_common's; the encoder runs in FP32 on the card. `engine/src/nemochonk/tests/vision_reference.py` is the NumPy reference it is compared with.
+- Memory: 3.3 GB of RAM from the first picture on; about 0.7 GB of card memory while a full-HD picture is encoded, up to 1 GB for the largest (1540x1540), so keep `--vram-reserve-gb 1.0`.
+- A picture in the conversation cache is recognized by its file's hash and costs nothing on later turns; encoded pictures are also kept in RAM (1 GiB) for prompts that have to be read again.
+- Not supported: pictures in assistant messages (refused) and the bare `--port` HTTP server (it answers 400). A damaged picture is a 400 from a user and a note in a tool result.
+- `--image PATH` attaches a picture to `--chat`; `--encode-image PATH --encode-out FILE` writes the raw BF16 rows without loading the language model.
 
 ### 1. Native GGUF (`Q4_K_M`, 55 GiB) with 2x RTX 3090 Peer-Direct, Elastic VMM, or Pipeline
 

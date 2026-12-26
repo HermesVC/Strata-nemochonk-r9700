@@ -20,6 +20,13 @@
 > | Reading a prompt | the same speed; 1.5K new tokens on top of 572K in 0.5 s |
 > | Quality | further from the released weights than MXFP4 (KL 0.035, same top token 92 %): that is the quantization, the engine adds rounding only |
 >
+> | Pictures (2026-12-27, encoder from the official BF16 weights, on the card) | |
+> | --- | --- |
+> | A 1920x1080 screenshot (1705 image tokens) | 3.8 s; the first picture after a start 16-20 s (3.3 GB of weights from the disk) |
+> | The same picture on later turns | not encoded or read again: the answer starts after 0.1-0.2 s, also behind 124K tokens |
+> | Against a float32 reference written from Mistral's code | within the rounding of the BF16 output (worst token cosine 0.999998) |
+> | Text | as fast as without vision; no card memory is held while no picture is encoded |
+>
 > | Quality of the released weights | |
 > | --- | --- |
 > | Against a float32/64 reference, 3328 tokens the model wrote itself (BF16 KV cache, build of 2026-12-22) | mean KL 0.0018 on the prompt path, 0.0016 on the decode path; same top token 98.4 % |
@@ -32,6 +39,7 @@
 >   contexts past 426K: [docs/benchmarks/2026-12-25-nemochonk-nano-r9700-deep-context.md](docs/benchmarks/2026-12-25-nemochonk-nano-r9700-deep-context.md);
 >   the IQ3_S GGUF: [docs/benchmarks/2026-12-26-nemochonk-nano-r9700-iq3s.md](docs/benchmarks/2026-12-26-nemochonk-nano-r9700-iq3s.md)
 > - Build and run on Windows / R9700: [docs/NEMOCHONK.md](docs/NEMOCHONK.md#agent-installation--windows--radeon-ai-pro-r9700)
+> - Pictures: `--vision-dir` with the official weights, through Strata's serve: [docs/NEMOCHONK.md](docs/NEMOCHONK.md#vision-pictures)
 > - Exactness tests: `engine/src/nemochonk/tests/` and `terminal/serve/test_nemochonk_*.py` (set `FAKE_NC_TEKKEN` to the
 >   model's `tekken.json`; without it they are skipped)
 > - Tuned on one machine (R9700 32 GB, Ryzen 5 5600X, 72 GB DDR4). A 16 GB RX 9070 XT is the same chip but holds far
@@ -39,7 +47,8 @@
 >
 > **Credits:** Strata (MIT, Niko1221 and contributors) and the authors of PR #10138 and the HIP port; Mistral for the
 > open weights (Mistral 5 Ecosystem Open-Weight License - the weights are not part of this repository); Anthropic's
-> Claude Code, which did most of the engineering under the fork author's direction and review. The original Strata README
+> Claude Code, which did most of the engineering under the fork author's direction and review; the picture support was
+> written largely by NemoChonk Nano itself, running on this engine, from Claude's specification and review. The original Strata README
 > follows.
 
 ---
