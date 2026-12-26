@@ -105,6 +105,28 @@ using gword_t = const __attribute__((address_space(1))) uint32_t;   // global me
 
 __device__ __forceinline__ uint32_t perm(uint32_t hi, uint32_t lo, uint32_t sel) { return __builtin_amdgcn_perm(hi, lo, sel); }
 
+// The BF16 low / high bytes of the 8 E2M1 magnitudes {0, .5, 1, 1.5, 2, 3, 4, 6} times 2^(e - 127), as two 8-byte tables.
+// 1 < e <= 127 (nc_moe_scales_ok checks the checkpoint's scales): every exponent stays in range and no subtraction borrows.
+struct Lut { uint32_t lo0, lo1, hi0, hi1; };
+__device__ __forceinline__ Lut d_e2m1_bf16_lut(uint32_t e) {
+    const uint32_t s = (127u - e) << 7, ss = s | (s << 16);
+    const uint32_t p01 = 0x3F000000u - (s << 16), p23 = 0x3FC03F80u - ss, p45 = 0x40404000u - ss, p67 = 0x40C04080u - ss;
+    Lut t;
+    t.lo0 = perm(p23, p01, 0x06040200u); t.hi0 = perm(p23, p01, 0x07050301u);
+    t.lo1 = perm(p67, p45, 0x06040200u); t.hi1 = perm(p67, p45, 0x07050301u);
+    return t;
+}
+// 8 MXFP4 nibbles (low nibble first) -> 8 BF16, one lane's part of a WMMA fragment
+__device__ __forceinline__ b8_t d_e2m1_fragment(uint32_t w, const Lut& t) {
+    const uint32_t sa = w & 0x07070707u, sb = (w >> 4) & 0x07070707u;
+    const uint32_t la = perm(t.lo1, t.lo0, sa), lb = perm(t.lo1, t.lo0, sb);
+    const uint32_t ha = perm(t.hi1, t.hi0, sa) | ((w & 0x08080808u) << 4), hb = perm(t.hi1, t.hi0, sb) | (w & 0x80808080u);
+    const uint32_t e0 = perm(ha, la, 0x05010400u), o0 = perm(hb, lb, 0x05010400u);
+    const uint32_t e1 = perm(ha, la, 0x07030602u), o1 = perm(hb, lb, 0x07030602u);
+    const u4_t r = {perm(o0, e0, 0x05040100u), perm(o0, e0, 0x07060302u), perm(o1, e1, 0x05040100u), perm(o1, e1, 0x07060302u)};
+    return __builtin_bit_cast(b8_t, r);
+}
+
 constexpr uint32_t kActMargin = 24;   // fp32 ulp; the approximation is within a few
 __device__ __forceinline__ float d_act_fast(float x, float clamp_scale, float inv_clamp) {   // clamp_scale * tanh(x / clamp_scale), x >= 0
     const float u = fminf(x * inv_clamp, 7.90531110763549805f), u2 = u * u;

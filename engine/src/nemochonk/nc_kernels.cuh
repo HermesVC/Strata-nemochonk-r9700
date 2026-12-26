@@ -422,11 +422,32 @@ void nc_tq_experts_groups(NcQuantType q1, NcQuantType q2, const __nv_bfloat16* l
 void nc_tq_experts_packet(NcQuantType q1, NcQuantType q2, const __nv_bfloat16* latent_in, const uint8_t* const* d_w1_ptrs, const uint8_t* const* d_w2_ptrs,
                           const int32_t* d_tok_idx, const float* d_weights, int n_tasks, __nv_bfloat16* inter_scratch, long long* accum_fixed,
                           int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream);
-// Dense matrices (NcQuantType::TILED): products for any number of tokens, 8 at a time, and the BF16 matrix for a prompt GEMM.  Up to
-// kTqGemvTokens tokens the products read less memory than unpacking the matrix writes, and they round no weight.
+// Decode windows of MXFP4 experts on the matrix cores (RDNA4): groups of at most max_count <= 8 tokens as nc_mxfp4_experts_gpu_grouped takes them,
+// or the packet of one token, with sums in fixed point as above.  Scales as nc_moe_scales_ok wants them; dimensions as nc_moe_tiled_supported.
+void nc_mx_experts_groups(const __nv_bfloat16* latent_in, const GpuExpertGroup* d_groups, int n_groups, int max_count, const int32_t* d_group_tok_ids,
+                          const float* d_group_weights, __nv_bfloat16* inter_scratch, long long* accum_fixed, int latent_dim, int inter_dim, float clamp_scale,
+                          cudaStream_t stream);
+void nc_mx_experts_packet(const __nv_bfloat16* latent_in, const uint8_t* const* d_w1_ptrs, const uint8_t* const* d_s1_ptrs, const uint8_t* const* d_w2_ptrs,
+                          const uint8_t* const* d_s2_ptrs, const int32_t* d_tok_idx, const float* d_weights, int n_tasks, __nv_bfloat16* inter_scratch,
+                          long long* accum_fixed, int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream);
+// Dense matrices (NcQuantType::TILED): C [M, N] = A [M, K] W^T for n matrices with one launch per type and 8 tokens (none may read another's output), and
+// the BF16 matrix for a prompt GEMM.  Up to kTqGemvTokens tokens the products read less memory than unpacking the matrix writes, and they round no weight.
 constexpr int kTqGemvTokens = 31;
-void nc_tq_gemv(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat16* C, int M, cudaStream_t stream);
-void nc_tq_gemv(const __nv_bfloat16* A, const NcLinearWeight& W, float* C, int M, cudaStream_t stream);
+struct NcTqGemv {
+    const __nv_bfloat16* A;
+    const NcLinearWeight* W;
+    void* C;
+    bool f32;   // C is float, else BF16
+};
+void nc_tq_gemv(const NcTqGemv* q, int n, int M, cudaStream_t stream);
+inline void nc_tq_gemv(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat16* C, int M, cudaStream_t stream) {
+    const NcTqGemv q{A, &W, C, false};
+    nc_tq_gemv(&q, 1, M, stream);
+}
+inline void nc_tq_gemv(const __nv_bfloat16* A, const NcLinearWeight& W, float* C, int M, cudaStream_t stream) {
+    const NcTqGemv q{A, &W, C, true};
+    nc_tq_gemv(&q, 1, M, stream);
+}
 void nc_tq_unpack_bf16(const NcLinearWeight& W, __nv_bfloat16* dst, cudaStream_t stream);
 
 void nc_kquant_experts_gpu_batched(

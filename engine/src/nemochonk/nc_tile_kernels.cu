@@ -204,6 +204,18 @@ template <> struct Codec<NcQuantType::Q8_0> {
     }
 };
 
+template <> struct Codec<NcQuantType::BF16> {   // the values themselves
+    static constexpr NcQuantType kType = NcQuantType::BF16;
+    static constexpr int kEntries = 0, kStride = 2;
+    static constexpr bool kMin = false;
+    using Entry = uint32_t;
+    __device__ static Entry entry(int) { return 0u; }
+    struct Regs { gbyte p; };   // read step by step: a lane's part of a record is 256 bytes
+    __device__ __forceinline__ static void load(gbyte rec, int lane, Regs& r) { r.p = rec + lane * 16; }
+    __device__ __forceinline__ static b8_t codes(const Regs& r, const Entry*, int kk) { return gload<b8_t>(r.p + kk * tq::kLanePart); }
+    __device__ __forceinline__ static float scale(const Regs&, int) { return 1.0f; }
+};
+
 // The table in shared memory, filled by a block's 256 threads; the caller synchronizes.
 template <class C> __device__ __forceinline__ void fill_lut(typename C::Entry* lut) {
     for (int i = threadIdx.x; i < C::kEntries; i += 256) lut[i] = C::entry(i);
@@ -308,14 +320,14 @@ template <int NS, int NW, int NT> __device__ __forceinline__ void zero(float (&a
 #endif   // __GFX12__
 
 // Where a kernel finds its experts: a prompt pass's or window's groups, or the packet of a one-token forward.
-struct Task { const uint8_t *w1, *w2; int first, count; };
+struct Task { const uint8_t *w1, *w2, *s1, *s2; int first, count; };   // s1, s2: MXFP4 scales of a group
 struct GroupTasks {
     const GpuExpertGroup* g;
-    __device__ __forceinline__ Task at(int i) const { const GpuExpertGroup q = g[i]; return {q.w1_packed, q.w2_packed, q.tok_offset, q.count}; }
+    __device__ __forceinline__ Task at(int i) const { const GpuExpertGroup q = g[i]; return {q.w1_packed, q.w2_packed, q.w1_scale, q.w2_scale, q.tok_offset, q.count}; }
 };
 struct PacketTasks {
     const uint8_t* const* w1; const uint8_t* const* w2;
-    __device__ __forceinline__ Task at(int i) const { return {w1[i], w2[i], i, 1}; }
+    __device__ __forceinline__ Task at(int i) const { return {w1[i], w2[i], nullptr, nullptr, i, 1}; }
 };
 
 // ---- Prompt passes: groups of up to 64 tokens, 256 weight rows per block, 2 weight tiles per wave.  Buffers as k_mxfp4_moe_tiled's. ----
@@ -410,22 +422,80 @@ __global__ void __launch_bounds__(256) k_tile_experts_window(const __nv_bfloat16
 #endif
 }
 
-// ---- Dense matrix-vector products for up to 8 tokens: C [NT, N] = A [NT, K] W^T.  nseg waves share a row tile's columns. ----
-template <NcQuantType QT, int NT, class OutT>
-__global__ void __launch_bounds__(256) k_tile_gemv(const __nv_bfloat16* __restrict__ A, const uint8_t* __restrict__ W, OutT* __restrict__ out, int N, int K, int nseg) {
+// ---- The same for MXFP4 experts (rows as the checkpoint has them: 4-bit E2M1 codes, one power-of-two scale per 32).  E2M1 x 2^k is exact in
+// BF16, so the products go straight into the fp32 sum.  A wave reads 64 bytes of each of its 16 rows at once. ----
+template <bool W2, int NT, class TASKS>
+__global__ void __launch_bounds__(32) k_mxfp4_experts_window(const __nv_bfloat16* __restrict__ act_in, TASKS tasks, const uint8_t* const* __restrict__ s1,
+                                                             const uint8_t* const* __restrict__ s2, const int32_t* __restrict__ tok_ids,
+                                                             const float* __restrict__ weights, void* __restrict__ out, int nseg, int inter_dim, int latent_dim,
+                                                             float clamp_scale, float inv_clamp) {
+#if defined(__GFX12__)
+    const Task t = tasks.at(blockIdx.y);
+    const int Kd = W2 ? inter_dim : latent_dim, cols = Kd / nseg;  // cols: a multiple of 128
+    const int lane = threadIdx.x, l16 = lane & 15, half = lane >> 4;
+    const int tile = blockIdx.x / nseg, seg = blockIdx.x % nseg, row = tile * 16 + l16;
+    const int r = l16 < t.count ? l16 : 0;
+    const int64_t arow = W2 ? t.first + r : tok_ids[t.first + r];
+    gp<b8_t> act = (gp<b8_t>)(act_in + arow * Kd + seg * cols) + half;
+    const uint8_t* wb = W2 ? t.w2 : t.w1;
+    const uint8_t* sb = W2 ? (s2 ? s2[blockIdx.y] : t.s2) : (s1 ? s1[blockIdx.y] : t.s1);
+    gword_t* wp = (gword_t*)(wb + (int64_t)row * (Kd >> 1) + seg * (cols >> 1)) + half;
+    gword_t* sp = (gword_t*)(sb + (int64_t)row * (Kd >> 5) + seg * (cols >> 5));
+    f8_t acc = rdna4::kZero8;
+    for (int k = 0; k < cols / 128; ++k) {
+        uint32_t w[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) w[j] = wp[(k * 8 + j) * 2];
+        const uint32_t sc = sp[k];                                // the scales of these 4 blocks
+        Lut e;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (!(j & 1)) e = d_e2m1_bf16_lut((sc >> (4 * j)) & 0xFFu);
+            acc = rdna4::d_wmma(act[(k * 8 + j) * 2], d_e2m1_fragment(w[j], e), acc);
+        }
+    }
+    if (half != 0) return;
+    #pragma unroll
+    for (int i = 0; i < NT; ++i) {
+        if (i >= t.count) break;
+        if constexpr (!W2) static_cast<uint16_t*>(out)[(int64_t)(t.first + i) * inter_dim + row] =
+            (uint16_t)(__float_as_uint(d_act_square(clamp_scale * tanhf(fmaxf(acc[i], 0.0f) * inv_clamp))) >> 16);
+        else d_accum_fixed(static_cast<long long*>(out) + (int64_t)tok_ids[t.first + i] * latent_dim + row, weights[t.first + i] * acc[i]);
+    }
+#endif
+}
+
+// ---- Dense matrix-vector products for up to 8 tokens: C [NT, N] = A [NT, K] W^T, several matrices of one type in one launch. ----
+// Kernels of one stream run one after the other, and each loses ~2 us while it fills and drains the card; a linear-attention layer has six input
+// projections.  (One kernel for all types was slower: clang gives the switch 250 registers.)  nseg waves share a row tile's columns.
+struct GemvJob {
+    const __nv_bfloat16* A;
+    const uint8_t* W;
+    void* C;
+    int N, K, nseg, first;   // first: the job's first block
+    bool f32;                // C is float, else BF16
+};
+constexpr int kMaxGemvJobs = 8;
+struct GemvJobs { GemvJob j[kMaxGemvJobs]; int n; };
+
+template <NcQuantType QT, int NT>
+__global__ void __launch_bounds__(256) k_tile_gemv(GemvJobs jobs) {
 #if defined(__GFX12__)
     using C = Codec<QT>;
     __shared__ __align__(16) typename C::Entry lut[lut_size(C::kEntries)];
     __shared__ float part[8][16][NT];
     fill_lut<C>(lut);
     __syncthreads();
-    const int nrec = K / kTqCols / nseg;
+    int ji = 0;
+    while (ji + 1 < jobs.n && (int)blockIdx.x >= jobs.j[ji + 1].first) ++ji;
+    const GemvJob q = jobs.j[ji];
+    const int nrec = q.K / kTqCols / q.nseg;
     const int lane = threadIdx.x & 31, l16 = lane & 15, half = lane >> 4;
-    const int w8 = threadIdx.x >> 5, wave = blockIdx.x * 8 + w8, tile = wave / nseg, seg = wave % nseg, row = tile * 16 + l16;
-    const bool live = row < N;                                    // N is a multiple of 16: whole waves
+    const int w8 = threadIdx.x >> 5, wave = ((int)blockIdx.x - q.first) * 8 + w8, tile = wave / q.nseg, seg = wave % q.nseg, row = tile * 16 + l16;
+    const bool live = tile * 16 < q.N;                            // whole waves: the rows up to a multiple of 16 exist, as zeros
     if (live) {
-        const ActPlain act{reinterpret_cast<const b8_t*>(A + (int64_t)(l16 < NT ? l16 : 0) * K + seg * nrec * kTqCols) + half};
-        gbyte rec[1] = {(gbyte)W + ((size_t)tile * nseg + seg) * nrec * nc_tq_record_bytes(QT)};
+        const ActPlain act{reinterpret_cast<const b8_t*>(q.A + (int64_t)(l16 < NT ? l16 : 0) * q.K + seg * nrec * kTqCols) + half};
+        gbyte rec[1] = {(gbyte)q.W + ((size_t)tile * q.nseg + seg) * nrec * nc_tq_record_bytes(QT)};
         float acc[1][1][NT];
         zero(acc);
         tile_loop<C, 1, 1, NT, false>(act, rec, nrec, lut, lane, acc);
@@ -435,13 +505,13 @@ __global__ void __launch_bounds__(256) k_tile_gemv(const __nv_bfloat16* __restri
         }
     }
     __syncthreads();
-    if (!live || half != 0 || seg != 0) return;
+    if (!live || half != 0 || seg != 0 || row >= q.N) return;
     #pragma unroll
     for (int i = 0; i < NT; ++i) {
         float v = part[w8][l16][i];
-        for (int s = 1; s < nseg; ++s) v += part[w8 + s][l16][i];
-        if constexpr (std::is_same_v<OutT, float>) out[(int64_t)i * N + row] = v;
-        else out[(int64_t)i * N + row] = nc_f32_to_bf16_dev(v);
+        for (int s = 1; s < q.nseg; ++s) v += part[w8 + s][l16][i];
+        if (q.f32) static_cast<float*>(q.C)[(int64_t)i * q.N + row] = v;
+        else static_cast<__nv_bfloat16*>(q.C)[(int64_t)i * q.N + row] = nc_f32_to_bf16_dev(v);
     }
 #endif
 }
@@ -486,7 +556,7 @@ __global__ void __launch_bounds__(256) k_tile_unpack(const uint8_t* __restrict__
 template <class F> bool with_type(NcQuantType qt, F&& fn) {
     switch (qt) {
 #define NC_TQ_CASE(T) case NcQuantType::T: fn(std::integral_constant<NcQuantType, NcQuantType::T>{}); return true;
-        NC_TQ_CASE(IQ2_XXS) NC_TQ_CASE(IQ2_S) NC_TQ_CASE(IQ3_XXS) NC_TQ_CASE(IQ3_S) NC_TQ_CASE(IQ4_XS) NC_TQ_CASE(Q4_K) NC_TQ_CASE(Q8_0)
+        NC_TQ_CASE(IQ2_XXS) NC_TQ_CASE(IQ2_S) NC_TQ_CASE(IQ3_XXS) NC_TQ_CASE(IQ3_S) NC_TQ_CASE(IQ4_XS) NC_TQ_CASE(Q4_K) NC_TQ_CASE(Q8_0) NC_TQ_CASE(BF16)
 #undef NC_TQ_CASE
         default: std::fprintf(stderr, "[nc] ERROR: no tiled kernel for %s\n", nc_qtype_name(qt)); return false;
     }
@@ -496,6 +566,20 @@ template <class F> void with_tokens(int n, F&& fn) {   // the smallest compiled 
     else if (n <= 2) fn(std::integral_constant<int, 2>{});
     else if (n <= 4) fn(std::integral_constant<int, 4>{});
     else fn(std::integral_constant<int, 8>{});
+}
+
+template <class TASKS>
+void run_mx_window(const __nv_bfloat16* latent_in, TASKS tasks, const uint8_t* const* s1, const uint8_t* const* s2, int n, int max_tokens, const int32_t* tok_ids,
+                   const float* weights, __nv_bfloat16* inter_scratch, long long* accum, int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream) {
+    const float inv = 1.0f / clamp_scale;
+    const int seg2 = inter_dim % 1024 == 0 ? std::min(8, inter_dim / 1024) : 1;
+    with_tokens(max_tokens, [&](auto nt) {
+        constexpr int NT = decltype(nt)::value;
+        k_mxfp4_experts_window<false, NT, TASKS><<<dim3(inter_dim / 16, n), 32, 0, stream>>>(
+            latent_in, tasks, s1, s2, tok_ids, weights, inter_scratch, 1, inter_dim, latent_dim, clamp_scale, inv);
+        k_mxfp4_experts_window<true, NT, TASKS><<<dim3(latent_dim / 16 * seg2, n), 32, 0, stream>>>(
+            inter_scratch, tasks, s1, s2, tok_ids, weights, accum, seg2, inter_dim, latent_dim, clamp_scale, inv);
+    });
 }
 
 template <class TASKS>
@@ -545,6 +629,18 @@ int nc_tq_experts_tiled(NcQuantType q1, NcQuantType q2, const __nv_bfloat16* lat
     return passes;
 }
 
+void nc_mx_experts_groups(const __nv_bfloat16* latent_in, const GpuExpertGroup* d_groups, int n_groups, int max_count, const int32_t* d_group_tok_ids,
+                          const float* d_group_weights, __nv_bfloat16* inter_scratch, long long* accum_fixed, int latent_dim, int inter_dim, float clamp_scale,
+                          cudaStream_t stream) {
+    if (n_groups > 0) run_mx_window(latent_in, GroupTasks{d_groups}, nullptr, nullptr, n_groups, max_count, d_group_tok_ids, d_group_weights, inter_scratch,
+                                    accum_fixed, latent_dim, inter_dim, clamp_scale, stream);
+}
+void nc_mx_experts_packet(const __nv_bfloat16* latent_in, const uint8_t* const* d_w1_ptrs, const uint8_t* const* d_s1_ptrs, const uint8_t* const* d_w2_ptrs,
+                          const uint8_t* const* d_s2_ptrs, const int32_t* d_tok_idx, const float* d_weights, int n_tasks, __nv_bfloat16* inter_scratch,
+                          long long* accum_fixed, int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream) {
+    if (n_tasks > 0) run_mx_window(latent_in, PacketTasks{d_w1_ptrs, d_w2_ptrs}, d_s1_ptrs, d_s2_ptrs, n_tasks, 1, d_tok_idx, d_weights, inter_scratch,
+                                   accum_fixed, latent_dim, inter_dim, clamp_scale, stream);
+}
 void nc_tq_experts_groups(NcQuantType q1, NcQuantType q2, const __nv_bfloat16* latent_in, const GpuExpertGroup* d_groups, int n_groups, int max_count,
                           const int32_t* d_group_tok_ids, const float* d_group_weights, __nv_bfloat16* inter_scratch, long long* accum_fixed,
                           int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream) {
@@ -558,32 +654,48 @@ void nc_tq_experts_packet(NcQuantType q1, NcQuantType q2, const __nv_bfloat16* l
                                 latent_dim, inter_dim, clamp_scale, stream);
 }
 
-template <class OutT>
-static void tq_gemv(const __nv_bfloat16* A, const NcLinearWeight& W, OutT* C, int M, cudaStream_t stream) {
-    const int nrec = W.K / kTqCols;
-    int nseg = 1;
-    while (nseg < 8 && nrec % (2 * nseg) == 0 && nrec / nseg > 4) nseg *= 2;   // 3 or 4 records per wave where the width allows it
-    const int blocks = (W.N / kTqRows * nseg + 7) / 8;
-    for (int m = 0; m < M; m += 8) {
-        const int n = std::min(M - m, 8);
-        with_type(W.tile_type, [&](auto t) {
-            auto run = [&](auto nt, int at) {
-                k_tile_gemv<decltype(t)::value, decltype(nt)::value, OutT><<<blocks, 256, 0, stream>>>(A + (int64_t)(m + at) * W.K, W.raw, C + (int64_t)(m + at) * W.N, W.N, W.K, nseg);
-            };
-            int at = 0;   // the output has room for M rows only: exact token counts
-            if (n - at >= 8) { run(std::integral_constant<int, 8>{}, at); at += 8; }
-            if (n - at >= 4) { run(std::integral_constant<int, 4>{}, at); at += 4; }
-            if (n - at == 3) { run(std::integral_constant<int, 3>{}, at); at += 3; }
-            if (n - at >= 2) { run(std::integral_constant<int, 2>{}, at); at += 2; }
-            if (n - at >= 1) run(std::integral_constant<int, 1>{}, at);
-        });
+static void tq_gemv_launch(NcQuantType type, const GemvJobs& jobs, int blocks, int M, cudaStream_t stream) {
+    with_type(type, [&](auto t) {
+        auto run = [&](auto nt, int m) {   // tokens m .. m + NT - 1
+            GemvJobs at = jobs;
+            for (int i = 0; i < at.n; ++i) {
+                GemvJob& j = at.j[i];
+                j.A += (int64_t)m * j.K;
+                j.C = static_cast<char*>(j.C) + (int64_t)m * j.N * (j.f32 ? 4 : 2);
+            }
+            k_tile_gemv<decltype(t)::value, decltype(nt)::value><<<blocks, 256, 0, stream>>>(at);
+        };
+        int m = 0;   // the outputs have room for M rows only: exact token counts
+        for (; M - m >= 8; m += 8) run(std::integral_constant<int, 8>{}, m);
+        if (M - m >= 4) { run(std::integral_constant<int, 4>{}, m); m += 4; }
+        if (M - m == 3) { run(std::integral_constant<int, 3>{}, m); m += 3; }
+        if (M - m == 2) { run(std::integral_constant<int, 2>{}, m); m += 2; }
+        if (M - m == 1) run(std::integral_constant<int, 1>{}, m);
+    });
+}
+void nc_tq_gemv(const NcTqGemv* q, int n, int M, cudaStream_t stream) {
+    uint64_t done = 0;   // n <= 64
+    for (int a = 0; a < n; ++a) {
+        if (done >> a & 1) continue;
+        const NcQuantType type = q[a].W->tile_type;
+        GemvJobs jobs{};
+        int blocks = 0;
+        for (int i = a; i < n && jobs.n < kMaxGemvJobs; ++i) {
+            const NcLinearWeight& W = *q[i].W;
+            if ((done >> i & 1) || W.tile_type != type) continue;
+            done |= uint64_t(1) << i;
+            const int nrec = W.K / kTqCols;
+            int nseg = 1;
+            while (nseg < 8 && nrec % (2 * nseg) == 0 && nrec / nseg > 4) nseg *= 2;   // 3 or 4 records per wave where the width allows it
+            jobs.j[jobs.n++] = GemvJob{q[i].A, W.raw, q[i].C, W.N, W.K, nseg, blocks, q[i].f32};
+            blocks += ((W.N + kTqRows - 1) / kTqRows * nseg + 7) / 8;
+        }
+        tq_gemv_launch(type, jobs, blocks, M, stream);
     }
 }
-void nc_tq_gemv(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat16* C, int M, cudaStream_t stream) { tq_gemv(A, W, C, M, stream); }
-void nc_tq_gemv(const __nv_bfloat16* A, const NcLinearWeight& W, float* C, int M, cudaStream_t stream) { tq_gemv(A, W, C, M, stream); }
 
 void nc_tq_unpack_bf16(const NcLinearWeight& W, __nv_bfloat16* dst, cudaStream_t stream) {
-    with_type(W.tile_type, [&](auto t) { k_tile_unpack<decltype(t)::value><<<(W.N / kTqRows + 7) / 8, 256, 0, stream>>>(W.raw, dst, W.N, W.K); });
+    with_type(W.tile_type, [&](auto t) { k_tile_unpack<decltype(t)::value><<<((W.N + kTqRows - 1) / kTqRows + 7) / 8, 256, 0, stream>>>(W.raw, dst, W.N, W.K); });
 }
 #else   // CUDA: these layers keep the K-quant kernels
 bool nc_tq_supported() { return false; }
@@ -593,8 +705,10 @@ void nc_tq_experts_groups(NcQuantType, NcQuantType, const __nv_bfloat16*, const 
                           long long*, int, int, float, cudaStream_t) {}
 void nc_tq_experts_packet(NcQuantType, NcQuantType, const __nv_bfloat16*, const uint8_t* const*, const uint8_t* const*, const int32_t*, const float*, int,
                           __nv_bfloat16*, long long*, int, int, float, cudaStream_t) {}
-void nc_tq_gemv(const __nv_bfloat16*, const NcLinearWeight&, __nv_bfloat16*, int, cudaStream_t) {}
-void nc_tq_gemv(const __nv_bfloat16*, const NcLinearWeight&, float*, int, cudaStream_t) {}
+void nc_tq_gemv(const NcTqGemv*, int, int, cudaStream_t) {}
+void nc_mx_experts_groups(const __nv_bfloat16*, const GpuExpertGroup*, int, int, const int32_t*, const float*, __nv_bfloat16*, long long*, int, int, float, cudaStream_t) {}
+void nc_mx_experts_packet(const __nv_bfloat16*, const uint8_t* const*, const uint8_t* const*, const uint8_t* const*, const uint8_t* const*, const int32_t*,
+                          const float*, int, __nv_bfloat16*, long long*, int, int, float, cudaStream_t) {}
 void nc_tq_unpack_bf16(const NcLinearWeight&, __nv_bfloat16*, cudaStream_t) {}
 #endif
 

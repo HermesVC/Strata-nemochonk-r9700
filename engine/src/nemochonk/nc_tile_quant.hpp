@@ -23,7 +23,7 @@ constexpr int kTqRows = 16, kTqCols = 256, kTqLanes = 32, kTqSteps = 16;
 inline bool nc_tq_type_ok(NcQuantType qt) noexcept {
     switch (qt) {
         case NcQuantType::IQ2_XXS: case NcQuantType::IQ2_S: case NcQuantType::IQ3_XXS: case NcQuantType::IQ3_S:
-        case NcQuantType::IQ4_XS: case NcQuantType::Q4_K: case NcQuantType::Q8_0: return true;
+        case NcQuantType::IQ4_XS: case NcQuantType::Q4_K: case NcQuantType::Q8_0: case NcQuantType::BF16: return true;
         default: return false;
     }
 }
@@ -40,6 +40,7 @@ constexpr uint32_t nc_tq_record_bytes(NcQuantType qt) noexcept {
         case NcQuantType::IQ4_XS:  return 16 * 136;
         case NcQuantType::Q4_K:    return 16 * 144;
         case NcQuantType::Q8_0:    return 16 * 272;
+        case NcQuantType::BF16:    return 16 * 512;
         default:                   return 0;
     }
 }
@@ -184,6 +185,10 @@ inline void pack_row(NcQuantType qt, const uint8_t* p, uint8_t* rec, int row) no
             }
             break;
         }
+        case NcQuantType::BF16:
+            for (int half = 0; half < 2; ++half)
+                for (int step = 0; step < kTqSteps; ++step) std::memcpy(lane16(step, half), p + 32 * step + 16 * half, 16);
+            break;
         case NcQuantType::Q8_0:
             for (int half = 0; half < 2; ++half)
                 for (int step = 0; step < kTqSteps; ++step)
@@ -243,6 +248,8 @@ inline void nc_tq_unpack_f32(NcQuantType qt, const uint8_t* rec, float out[kTqRo
                     scale[step] = nc_dq::fp16_to_f32((uint16_t)w[3]) * (float)ls;
                     mn[step] = nc_dq::fp16_to_f32((uint16_t)(w[3] >> 16)) * (float)lm;
                 }
+            } else if (qt == NcQuantType::BF16) {
+                scale[step] = 1.0f;
             } else if (qt == NcQuantType::Q8_0) {
                 scale[step] = nc_dq::fp16_to_f32(reinterpret_cast<const uint16_t*>(rec + at.scale)[8 * row + b]);
             } else scale[step] = d * (float)(2u * ((nib >> (4 * b)) & 15u) + 1u);
@@ -266,6 +273,9 @@ inline void nc_tq_unpack_f32(NcQuantType qt, const uint8_t* rec, float out[kTqRo
                     for (int j = 0; j < 8; ++j) code[j] = (float)((g >> (8 * j)) & 255u);
                     break;
                 }
+                case NcQuantType::BF16:
+                    for (int j = 0; j < 8; ++j) code[j] = nc_dq::bf16_to_f32((uint16_t)(lw(step, j >> 1) >> (16 * (j & 1))));
+                    break;
                 case NcQuantType::Q8_0:
                     for (int j = 0; j < 8; ++j) code[j] = (float)(int8_t)(lw(step >> 1, 2 * (step & 1) + (j >> 2)) >> (8 * (j & 3)));
                     break;

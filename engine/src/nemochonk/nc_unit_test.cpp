@@ -2687,7 +2687,7 @@ static std::vector<uint8_t> random_gguf_rows(NcQuantType qt, int N, int K, std::
     return v;
 }
 static const NcQuantType kTileTypes[] = {NcQuantType::IQ2_XXS, NcQuantType::IQ2_S, NcQuantType::IQ3_XXS, NcQuantType::IQ3_S,
-                                         NcQuantType::IQ4_XS, NcQuantType::Q4_K, NcQuantType::Q8_0};
+                                         NcQuantType::IQ4_XS, NcQuantType::Q4_K, NcQuantType::Q8_0, NcQuantType::BF16};
 
 // nc_tq_pack moves bits only: every weight decoded from a record equals the GGUF decoder's.
 static bool test_tile_layout() {
@@ -2854,6 +2854,114 @@ static bool test_tile_kernels() {
     const bool ok = dense_err < 4e-7 && unpack_bad == 0 && round_bad == 0 && exp_err < 4e-7 && act_far == 0 && same;
     std::printf("[%s] tiled GGUF kernels vs fp64: dense %.1e, experts %.1e (of the products' magnitudes), unpacked weights wrong %zu, activations off by > 2 ulp %zu "
                 "of %zu, grouping %s\n", ok ? "PASS" : "FAIL", dense_err, exp_err, unpack_bad + round_bad, act_far, act_n, same ? "changes nothing" : "CHANGES THE RESULT");
+    return ok;
+}
+
+// MXFP4 experts of decode windows on the matrix cores: the first matrix's output has the bits of the prompt kernels, one-token packets give the
+// bits of groups, and the second matrix is as close to fp64 as the older kernels.
+static bool test_mxfp4_windows() {
+    const int T = 24, L = 768, I = 4096, E = 7;
+    if (!nc_moe_tiled_supported(L, I)) {
+        std::printf("[PASS/CHECK] MXFP4 windows on the matrix cores: not on this device\n");
+        return true;
+    }
+    using bf = __nv_bfloat16;
+    std::mt19937 rng(20261228);
+    std::normal_distribution<float> nd(0.0f, 2.0f);
+    const size_t wb = (size_t)I * L / 2, sb = (size_t)I * L / 32, eb = 2 * (wb + sb);
+    std::vector<uint8_t> h_exp(eb * E);
+    for (auto& b : h_exp) b = (uint8_t)rng();
+    for (int e = 0; e < E; ++e)
+        for (size_t i = 0; i < sb; ++i) {
+            h_exp[eb * e + wb + i] = (uint8_t)(e == 0 ? 2 + rng() % 126 : 114 + rng() % 10);
+            h_exp[eb * e + 2 * wb + sb + i] = (uint8_t)(114 + rng() % 10);
+        }
+    std::vector<uint16_t> x((size_t)T * L);
+    for (auto& v : x) v = f32_to_bf16(nd(rng));
+    std::vector<void*> mem;
+    auto up = [&](const auto& v) {
+        void* p = nullptr;
+        cudaMalloc(&p, v.size() * sizeof(v[0]));
+        cudaMemcpy(p, v.data(), v.size() * sizeof(v[0]), cudaMemcpyHostToDevice);
+        mem.push_back(p);
+        return p;
+    };
+    const uint8_t* de = static_cast<const uint8_t*>(up(h_exp));
+    const bf* dx = static_cast<const bf*>(up(x));
+    bf *di = static_cast<bf*>(up(std::vector<uint16_t>((size_t)8 * T * I))), *dl = static_cast<bf*>(up(std::vector<uint16_t>((size_t)8 * T * L)));
+    long long* fx = static_cast<long long*>(up(std::vector<long long>((size_t)T * L)));
+    float* sum = static_cast<float*>(up(std::vector<float>((size_t)T * L)));
+    // each token goes through expert t % E; mode 0 = prompt kernels, 1 = window groups, 2 = packets, 3 = the older window kernels
+    auto run = [&](int mode, std::vector<float>& out, std::vector<uint16_t>& h) {
+        std::vector<GpuExpertGroup> g;
+        std::vector<int32_t> tok;
+        std::vector<float> wt;
+        for (int e = 0; e < E; ++e) {
+            const uint8_t* b = de + eb * e;
+            std::vector<int> mine;
+            for (int t = e; t < T; t += E) mine.push_back(t);
+            for (size_t i = 0; i < mine.size(); i += mode == 2 ? 1 : mine.size()) {
+                const int c = mode == 2 ? 1 : (int)mine.size();
+                g.push_back(GpuExpertGroup{b, b + wb, b + wb + sb, b + 2 * wb + sb, (int32_t)tok.size(), c});
+                for (int j = 0; j < c; ++j) { tok.push_back(mine[i + (size_t)j]); wt.push_back(0.1f + 0.01f * (float)mine[i + (size_t)j]); }
+                while (mode == 0 && (tok.size() & 15)) { tok.push_back(0); wt.push_back(0.0f); }
+            }
+        }
+        const GpuExpertGroup* dg = static_cast<const GpuExpertGroup*>(up(g));
+        const int32_t* dt = static_cast<const int32_t*>(up(tok));
+        const float* dw = static_cast<const float*>(up(wt));
+        cudaMemset(fx, 0, (size_t)T * L * 8);
+        cudaMemset(sum, 0, (size_t)T * L * 4);
+        if (mode == 0) nc_mxfp4_experts_tiled(dx, dg, g.data(), (int)g.size(), dt, dw, dl, di, 8 * T, fx, L, I, 16.0f, nullptr);
+        else if (mode == 1) nc_mx_experts_groups(dx, dg, (int)g.size(), (T + E - 1) / E, dt, dw, di, fx, L, I, 16.0f, nullptr);
+        else if (mode == 3) nc_mxfp4_experts_gpu_grouped(dx, dg, (int)g.size(), dt, dw, di, sum, L, I, 16.0f, nullptr, false);
+        else {
+            std::vector<const uint8_t*> p[4];
+            for (const auto& q : g) { p[0].push_back(q.w1_packed); p[1].push_back(q.w1_scale); p[2].push_back(q.w2_packed); p[3].push_back(q.w2_scale); }
+            auto ptrs = [&](int k) { return static_cast<const uint8_t* const*>(up(p[k])); };
+            nc_mx_experts_packet(dx, ptrs(0), ptrs(1), ptrs(2), ptrs(3), dt, dw, (int)g.size(), di, fx, L, I, 16.0f, nullptr);
+        }
+        if (mode != 3) nc_moe_accum_to_f32(fx, sum, (int64_t)T * L, nullptr);
+        cudaDeviceSynchronize();
+        out.resize((size_t)T * L);
+        cudaMemcpy(out.data(), sum, out.size() * 4, cudaMemcpyDeviceToHost);
+        std::vector<uint16_t> raw((size_t)8 * T * I);
+        cudaMemcpy(raw.data(), di, raw.size() * 2, cudaMemcpyDeviceToHost);
+        h.assign((size_t)T * I, 0);
+        for (const auto& q : g)
+            for (int r = 0; r < q.count; ++r)
+                for (int c = 0; c < I; ++c)
+                    h[(size_t)tok[(size_t)(q.tok_offset + r)] * I + c] = mode == 0
+                        ? raw[(size_t)(q.tok_offset + (r & ~15)) * I + (size_t)(c >> 4) * 256 + (size_t)(r & 15) * 16 + (c & 15)]
+                        : raw[(size_t)(q.tok_offset + r) * I + c];
+    };
+    std::vector<float> s[4];
+    std::vector<uint16_t> h[4];
+    for (int m = 0; m < 4; ++m) run(m, s[m], h[m]);
+    // the second matrix over the first one's output in fp64: the largest error as a part of the products' magnitudes
+    double err[4] = {0, 0, 0, 0};
+    static const double kMag[8] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
+    for (int t = 0; t < T; t += 5)
+        for (int r = 0; r < L; r += 3) {
+            const uint8_t* b = h_exp.data() + eb * (size_t)(t % E) + wb + sb;
+            double y = 0, mag = 1e-300;
+            for (int k = 0; k < I; ++k) {
+                const uint32_t q = b[(size_t)r * (I / 2) + (size_t)(k >> 1)] >> (4 * (k & 1));
+                const double v = (q & 8 ? -1.0 : 1.0) * kMag[q & 7] * std::ldexp(1.0, (int)b[wb + (size_t)r * (I / 32) + (size_t)(k >> 5)] - 127) *
+                                 bf16_to_f32(h[0][(size_t)t * I + (size_t)k]);
+                y += v;
+                mag += std::fabs(v);
+            }
+            const double w = 0.1f + 0.01f * (float)t;
+            for (int m = 0; m < 4; ++m) err[m] = std::max(err[m], std::fabs(s[m][(size_t)t * L + (size_t)r] - w * y) / (w * mag));
+        }
+    size_t nz = 0;
+    for (uint16_t v : h[0]) nz += v != 0;
+    for (void* p : mem) cudaFree(p);
+    const bool bits = h[1] == h[0] && h[2] == h[0] && s[1] == s[2];
+    const bool ok = bits && nz > h[0].size() / 4 && err[1] < 1e-6 && err[2] < 1e-6;
+    std::printf("[%s] MXFP4 windows on the matrix cores: bits of the first matrix and of packets %s; error against fp64 %.1e (prompt kernels %.1e, older window kernels "
+                "%.1e) of the products' magnitudes\n", ok ? "PASS" : "FAIL", bits ? "equal" : "DIFFER", err[1], err[0], err[3]);
     return ok;
 }
 
@@ -4123,6 +4231,7 @@ int main(int argc, char** argv) {
     NC_RUN(test_moe_tiled_vs_grouped);
     NC_RUN(test_tile_layout);
     NC_RUN(test_tile_kernels);
+    NC_RUN(test_mxfp4_windows);
     NC_RUN(test_elastic_slots);
     NC_RUN(test_mmproj_gguf);
     NC_RUN(test_dsa_indexer_tc_parity);
