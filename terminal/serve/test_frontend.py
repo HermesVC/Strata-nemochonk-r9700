@@ -203,6 +203,55 @@ class ForcedCallOpening(unittest.TestCase):
         self.assertIsNone(forced_call("auto", one))
 
 
+class ManyControlTokens(unittest.TestCase):
+    """A tokenizer with ~1000 control tokens (NemoChonk's Tekken): the marks are found as one range of code points."""
+
+    def setUp(self):
+        from serve.frontend import literal_tags
+        self.tags = literal_tags([f"<SPECIAL_{i}>" for i in range(1000)] + ["[INST]", "</s>"])
+
+    def test_marks_come_back_as_the_text_and_its_spans(self):
+        import random
+        from serve.frontend import _mark, unmark_think_literals
+        rng = random.Random(7)
+        names = list(self.tags)
+        for _ in range(200):
+            pieces = [rng.choice(names) if rng.random() < 0.4 else
+                      rng.choice(["a", "<", "[INST", "\n", "\u0436", "\U0001F600", "\uE000", "\U000F0000", "\U000FFFFF"])
+                      for _ in range(rng.randrange(12))]
+            text = "".join(pieces)
+            marked = _mark(text, self.tags)
+            back, spans = unmark_think_literals(marked, self.tags)
+            self.assertEqual(back, text)
+            marks = {v: k for k, v in self.tags.items()}
+            self.assertEqual([back[a:b] for a, b in spans], [marks[c] for c in marked if c in marks])
+
+    def test_marking_equals_one_replace_per_literal(self):
+        import random
+        from serve.frontend import _has_tag, _mark, literal_tags
+        rng = random.Random(11)
+        tags = literal_tags([f"<SPECIAL_{i}>" for i in range(1000)] + ["[INST]", "</s>", "<a>", "<a><b>", "<b>", "[", "x",
+                             "abcdefgh", "zabcd", "abcd"])      # "zabcd" goes before the shorter "abcd", though "abcd" shares a group with the longest
+        names = list(tags)
+        for _ in range(500):
+            text = "".join(rng.choice(names) if rng.random() < 0.5 else rng.choice(["<", "<a", "><b>", "<SPECIAL_1", "2>", "[INS", " "])
+                           for _ in range(rng.randrange(10)))
+            want = text
+            for tag, mark in tags.items():
+                want = want.replace(tag, mark)
+            self.assertEqual(_mark(text, tags), want)
+            self.assertEqual(_has_tag({"content": [text]}, tags), any(t in text for t in tags))
+
+    def test_a_long_prompt_does_not_cost_seconds(self):
+        import time
+        from serve.frontend import _mark, unmark_think_literals
+        marked = "x = 1; print(x)\n" * 125_000 + _mark("</s>", self.tags)      # 2M characters, ~500K tokens
+        t = time.perf_counter()
+        _, spans = unmark_think_literals(marked, self.tags)
+        self.assertLess(time.perf_counter() - t, 1.0)       # ~0.02 s; one comparison per mark and character took ~4 s
+        self.assertEqual(len(spans), 1)
+
+
 class QuotedToolCallCloser(unittest.TestCase):
     """#2026: a `</tool_call>` a user quotes is text, not the end-of-call token (type 4: matched even without
     parse_special); an assistant message replaying raw call text keeps the model's own tokens."""

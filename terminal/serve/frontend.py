@@ -15,6 +15,7 @@ and the formats change often; the engine boundary is token ids in, text deltas o
 """
 from __future__ import annotations
 
+import functools
 import json
 import math
 import logging
@@ -388,12 +389,29 @@ VISION_TAGS = {"<|vision_start|>": "\U000F0E03", "<|image_pad|>": "\U000F0E04", 
 # writes the tool-result markers around a tool message itself; only the text inside a message is marked.
 TOOL_LITERAL_TAGS = {"</tool_call>": "\U000F0E07", "<tool_call>": "\U000F0E08", "<tool_response>": "\U000F0E09",
                      "</tool_response>": "\U000F0E0A"}
-LITERAL_TAGS = {**THINK_TAGS, **VISION_TAGS, **TOOL_LITERAL_TAGS}
+
+
+class _Tags(dict):
+    """{literal: mark}, in the order the literals are replaced.  A text is searched once per distinct first four
+    characters, not once per literal: of a tokenizer's ~1000 control tokens nearly all share theirs ("<SPECIAL_12>")."""
+
+    def __init__(self, tags):
+        super().__init__(tags)
+        self._groups: dict[str, list[tuple[int, str, str]]] = {}
+        for rank, (tag, mark) in enumerate(self.items()):
+            self._groups.setdefault(tag[:4], []).append((rank, tag, mark))
+
+    def candidates(self, text: str) -> list[tuple[int, str, str]]:
+        """(rank, literal, mark) of every literal that can be in `text`, in the dict's order."""
+        return sorted(x for start, group in self._groups.items() if start in text for x in group)
+
+
+LITERAL_TAGS = _Tags({**THINK_TAGS, **VISION_TAGS, **TOOL_LITERAL_TAGS})
 THINK_MARKS = {v: k for k, v in LITERAL_TAGS.items()}
 CONTROL_MARK0 = 0xF0E10      # the control tokens' marks start here, clear of the two sets above
 
 
-def literal_tags(controls) -> dict[str, str]:
+def literal_tags(controls) -> _Tags:
     """LITERAL_TAGS plus a mark for each control token's text (`controls`: the tokenizer's CONTROL literals,
     <|im_start|>, <|im_end|>, <|endoftext|>, ...).  The rendered prompt is encoded with those literals parsed, so one
     written inside a message - a file an agent reads, a pasted chat template - opened or ended a turn there.  Longest
@@ -401,16 +419,16 @@ def literal_tags(controls) -> dict[str, str]:
     tags = {**LITERAL_TAGS, **{c: chr(CONTROL_MARK0 + k) for k, c in enumerate(c for c in controls
                                                                                 if c not in LITERAL_TAGS)
                                if CONTROL_MARK0 + k < 0x10FFFE}}
-    return dict(sorted(tags.items(), key=lambda t: -len(t[0])))
+    return _Tags(sorted(tags.items(), key=lambda t: -len(t[0])))
 
 
-def _mark(text: str, tags: dict[str, str] = LITERAL_TAGS) -> str:
-    for tag, mark in tags.items():
+def _mark(text: str, tags: _Tags = LITERAL_TAGS) -> str:
+    for _, tag, mark in tags.candidates(text):      # (a mark is in no literal: replacing one cannot make another appear)
         text = text.replace(tag, mark)
     return text
 
 
-def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
+def _mark_deep(v, tags: _Tags = LITERAL_TAGS):
     if isinstance(v, str):
         return _mark(v, tags)
     if isinstance(v, dict):
@@ -420,9 +438,9 @@ def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
     return v
 
 
-def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
+def _has_tag(v, tags: _Tags = LITERAL_TAGS) -> bool:
     if isinstance(v, str):
-        return any(tag in v for tag in tags)
+        return any(tag in v for _, tag, _ in tags.candidates(v))
     if isinstance(v, dict):
         return any(_has_tag(x, tags) for x in v.values())
     if isinstance(v, list):
@@ -433,7 +451,7 @@ def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
 _TOOL_RESULT_OPEN, _TOOL_RESULT_CLOSE = "<tool_response>", "</tool_response>"
 
 
-def _keep_tool_result_wrap(content, tags: dict[str, str]):
+def _keep_tool_result_wrap(content, tags: _Tags):
     """A user message whose whole text is <tool_response>...</tool_response> (a client that formats a tool result the way
     the template does for a tool message) keeps that outer pair as the markers - the template tells such a turn from a
     real question by exactly that pair - and only the text inside is marked.  None: not such a message."""
@@ -468,7 +486,7 @@ def _keep_tool_result_wrap(content, tags: dict[str, str]):
             [{**content[-1], "text": wrap(texts[-1], False, True)}])
 
 
-def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS):
+def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: _Tags = LITERAL_TAGS):
     """#537: (messages, tools) with every literal <think> / </think> (#554: and vision marker) in their text swapped for
     LITERAL_TAGS' marks (or `tags`': literal_tags() adds the control tokens' texts), and
     whether there was one (None: no change, the same objects back - a prompt without them renders as it always did).
@@ -477,7 +495,7 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     if not _has_tag(messages, tags) and not _has_tag(tools, tags):
         return messages, tools, False
     out = []
-    own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}     # what an assistant message keeps as written
+    own = _Tags((t, v) for t, v in tags.items() if t not in TOOL_LITERAL_TAGS)     # what an assistant message keeps as written
     for m in messages:
         m = dict(m)
         content = m.get("content")
@@ -498,14 +516,23 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     return out, _mark_deep(tools, tags), True
 
 
-_THINK_MARK_RE = re.compile("|".join(THINK_MARKS))
+@functools.lru_cache(maxsize=16)
+def _mark_re(marks: str) -> re.Pattern:
+    """A pattern for any one of `marks` (each a single character) as ranges of code points.  Python's `re` turns
+    "a|b|..." into a list it compares one by one for characters above U+FFFF, where the marks are: with a tokenizer of
+    ~1000 control tokens (NemoChonk's Tekken) that was ~1000 comparisons per character of the prompt - 3.4 s at 470K
+    tokens, before every answer."""
+    codes = sorted({ord(m) for m in marks})
+    cuts = [i for i, c in enumerate(codes) if i == 0 or c != codes[i - 1] + 1] + [len(codes)]
+    return re.compile("[" + "".join(f"{re.escape(chr(codes[a]))}-{re.escape(chr(codes[b - 1]))}"
+                                    for a, b in zip(cuts, cuts[1:])) + "]")
 
 
-def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> tuple[str, list[tuple[int, int]]]:
+def unmark_think_literals(prompt: str, tags: _Tags = LITERAL_TAGS) -> tuple[str, list[tuple[int, int]]]:
     """The rendered prompt with THINK_TAGS' marks turned back into the tags' text, and the (start, end) spans of those
     tags in it: the server encodes them as ordinary text (the tokenizer's encode_plain_spans)."""
     marks = THINK_MARKS if tags is LITERAL_TAGS else {v: k for k, v in tags.items()}
-    mark_re = _THINK_MARK_RE if tags is LITERAL_TAGS else re.compile("|".join(map(re.escape, marks)))
+    mark_re = _mark_re("".join(marks))
     out, spans, pos, n = [], [], 0, 0
     for m in mark_re.finditer(prompt):
         out.append(prompt[pos:m.start()])
