@@ -126,16 +126,25 @@ for the prompt and decode speeds, and [deep contexts](benchmarks/2026-12-25-nemo
 for what lies past 426K tokens. Do not commit credentials, raw prompts, model outputs, or
 weights. Review the official model license before redistribution.
 
+A GGUF whose experts are IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q4_K or Q8_0 (measured: ISTA's GSQ-RCO IQ3_S) runs on the same path with the same
+flags, faster in decode and with half the RAM; the draft layer comes from the official checkpoint if the file has none:
+
+```bat
+build-up-hip\strata-nemochonk.exe --model <file>.gguf --mtp-dir <official-safetensors-dir> [the flags above]
+```
+
+See the [IQ3_S report](benchmarks/2026-12-26-nemochonk-nano-r9700-iq3s.md) for speed and for what the quantization costs.
+
 ### How prompts run on RDNA4
 
-Prompts of 32 tokens and more take *prompt passes* (one GPU, safetensors, MXFP4 experts): up to `--prompt-super` chunks (default 3) of
+Prompts of 32 tokens and more take *prompt passes* (one GPU; MXFP4 experts or a GGUF with the expert types above): up to `--prompt-super` chunks (default 3) of
 `--chunk` tokens go through a block before the next block starts, so an expert the VRAM cache lacks is copied over PCIe once for all of them.
-The result does not depend on the number of chunks or of cached experts: the same prompt gives the same bytes. Other setups (GGUF, two GPUs,
+The result does not depend on the number of chunks or of cached experts: the same prompt gives the same bytes. Other setups (GGUF files with other expert types, two GPUs,
 a peer GPU, CUDA) read prompts chunk by chunk as before.
 
 Switches for comparisons and bug hunts, all optional: `--prompt-super 1`; environment variables `NC_MOE_KERNEL=old`, `NC_MQA_KERNEL=old`,
 `NC_TOPK_KERNEL=old`, `NC_IDX_KERNEL=scalar`, `NC_GDP_KERNEL=block` (the kernels before), `NC_DENSE_P12=0` (BF16 weights in 16 bits),
-`NC_STAGE_CACHE=0` (decode copies every missing expert anew). For byte-by-byte comparisons of decoded text pin the draft depth
+`NC_STAGE_CACHE=0` (decode copies every missing expert anew), `NC_IQ_KERNEL=int8` (GGUF weights on the K-quant kernels, which round activations to int8). For byte-by-byte comparisons of decoded text pin the draft depth
 (`--mtp-adaptive 0`), because the adaptive one follows measured times.
 
 ## Quick Usage

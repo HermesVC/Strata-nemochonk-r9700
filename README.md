@@ -13,7 +13,14 @@
 > | Generation, short greedy chats with drafts | 112 tok/s English, 103 code, 89 Russian |
 > | Generation deep in a context (Russian reasoning / code) | 72 / 71 tok/s at 297K, 64 / 74 at 447K, 61 / 69 at 572K |
 >
-> | Quality | |
+> | The GSQ-RCO IQ3_S GGUF on the same engine (2026-12-26) | |
+> | --- | --- |
+> | Generation, short greedy chats with drafts | 190 tok/s English, 172 code, 170 Russian |
+> | Generation at 572K (Russian reasoning / code) | 96 / 117 tok/s |
+> | Reading a prompt | the same speed; 1.5K new tokens on top of 572K in 0.5 s |
+> | Quality | further from the released weights than MXFP4 (KL 0.035, same top token 92 %): that is the quantization, the engine adds rounding only |
+>
+> | Quality of the released weights | |
 > | --- | --- |
 > | Against a float32/64 reference, 3328 tokens the model wrote itself (BF16 KV cache, build of 2026-12-22) | mean KL 0.0018 on the prompt path, 0.0016 on the decode path; same top token 98.4 % |
 > | Needle test, facts planted over 8 turns | 38/38 to 496K tokens, 37/38 to 590K |
@@ -22,7 +29,8 @@
 >
 > - Results, configuration and evidence limits: [docs/benchmarks/2026-12-21-nemochonk-nano-r9700-windows.md](docs/benchmarks/2026-12-21-nemochonk-nano-r9700-windows.md);
 >   how prompts became ~3x faster, checks against the reference: [docs/benchmarks/2026-12-22-nemochonk-nano-r9700-prefill.md](docs/benchmarks/2026-12-22-nemochonk-nano-r9700-prefill.md);
->   contexts past 426K: [docs/benchmarks/2026-12-25-nemochonk-nano-r9700-deep-context.md](docs/benchmarks/2026-12-25-nemochonk-nano-r9700-deep-context.md)
+>   contexts past 426K: [docs/benchmarks/2026-12-25-nemochonk-nano-r9700-deep-context.md](docs/benchmarks/2026-12-25-nemochonk-nano-r9700-deep-context.md);
+>   the IQ3_S GGUF: [docs/benchmarks/2026-12-26-nemochonk-nano-r9700-iq3s.md](docs/benchmarks/2026-12-26-nemochonk-nano-r9700-iq3s.md)
 > - Build and run on Windows / R9700: [docs/NEMOCHONK.md](docs/NEMOCHONK.md#agent-installation--windows--radeon-ai-pro-r9700)
 > - Exactness tests: `engine/src/nemochonk/tests/` and `terminal/serve/test_nemochonk_*.py` (set `FAKE_NC_TEKKEN` to the
 >   model's `tekken.json`; without it they are skipped)
