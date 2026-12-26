@@ -37,6 +37,9 @@ struct NcVisionOps {
 
 namespace vision_detail {
 
+// Rows per pass.  Attention: every pass costs two BLAS calls per head whatever its size, full HD on an R9700 takes 2.5 s with 1024 rows, 1.9 s with 2048.
+inline constexpr int kAttentionBlock = 2048, kFfnBlock = 1024;
+
 using TensorSpec = std::pair<std::string, std::vector<int64_t>>;
 
 inline std::vector<TensorSpec> tensor_specs(const NcVisionConfig& c) {
@@ -99,7 +102,7 @@ inline size_t buffer_floats(const NcVisionConfig& c, int N, int attention_block,
 }  // namespace vision_detail
 
 inline size_t nc_vision_buffer_floats(const NcVisionConfig& c, int N) {
-    return vision_detail::buffer_floats(c, N, 1024, 1024);
+    return vision_detail::buffer_floats(c, N, vision_detail::kAttentionBlock, vision_detail::kFfnBlock);
 }
 
 #ifdef NC_VISION_TEST
@@ -435,8 +438,8 @@ private:
     std::unordered_map<std::string, std::vector<uint16_t>> weights_;
     bool opened_ = false;
     bool weights_loaded_ = false;
-    int attention_block_ = 1024;
-    int ffn_block_ = 1024;
+    int attention_block_ = vision_detail::kAttentionBlock;
+    int ffn_block_ = vision_detail::kFfnBlock;
 };
 
 }  // namespace strata::nemochonk

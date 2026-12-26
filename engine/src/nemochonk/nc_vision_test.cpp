@@ -272,7 +272,7 @@ static void test_golden(const fs::path& golden) {
             const bool small = enc.encode(chw, grid, small_ops, small_bf16, err, &small_fp32);
             result("smaller attention/ffn blocks", small && relative_error(small_fp32, fp32) <= 3e-5 &&
                    small_ops.allocated_floats() == nc_vision_buffer_floats_blocks(enc.config(), N, 4, 5), err);
-            enc.set_blocks(1024, 1024);
+            enc.set_blocks(vision_detail::kAttentionBlock, vision_detail::kFfnBlock);
         }
     }
     const uint8_t garbage[] = {1, 2, 3, 4};

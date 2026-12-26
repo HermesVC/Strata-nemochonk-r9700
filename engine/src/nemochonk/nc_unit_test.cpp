@@ -3051,7 +3051,7 @@ static bool test_vision_ops() {
         for (float& x : v) x = dist(rng);
         return v;
     };
-    auto compare = [&](const std::string& name, const std::vector<float>& a, const std::vector<float>& b) {
+    auto compare = [&](const std::string& name, const std::vector<float>& a, const std::vector<float>& b, double limit = 1e-5) {
         if (a.size() != b.size()) return false;
         double d = 0.0, n = 0.0;
         for (size_t i = 0; i < a.size(); ++i) {
@@ -3059,7 +3059,7 @@ static bool test_vision_ops() {
             n += static_cast<double>(b[i]) * b[i];
         }
         const double error = n > 0.0 ? std::sqrt(d / n) : std::sqrt(d);
-        if (!(error <= 1e-5)) {
+        if (!(error <= limit)) {
             std::printf("[FAIL] vision %s relative error %.3g\n", name.c_str(), error);
             return false;
         }
@@ -3193,7 +3193,7 @@ static bool test_vision_ops() {
             std::vector<uint8_t> raw((std::istreambuf_iterator<char>(expected_file)), std::istreambuf_iterator<char>());
             std::vector<float> expected(raw.size() / sizeof(float));
             if (!raw.empty()) std::memcpy(expected.data(), raw.data(), raw.size());
-            ok = compare("golden encode " + name, fp32, expected) && ok;
+            ok = compare("golden encode " + name, fp32, expected, 3e-5) && ok;   // a whole encode, as in nc_vision_test
         }
     }
     std::printf("[%s] vision GPU operations vs host\n", ok ? "PASS/CHECK" : "FAIL");
