@@ -213,6 +213,13 @@ inline uint64_t nc_vmm_chunk_bytes(int dev_id) {
     return ((want + g - 1) / g) * g;
 }
 
+// The slots of one layer that lie wholly inside the first mapped_b bytes of an interleaved expert pool: slot s is at s * row + off.
+inline int nc_elastic_slots(uint64_t mapped_b, uint64_t off, uint64_t expert_b, uint64_t row, int max_slots) {
+    if (row == 0 || expert_b == 0 || mapped_b < off + expert_b) return 0;
+    const uint64_t n = (mapped_b - off - expert_b) / row + 1;
+    return n < (uint64_t)max_slots ? (int)n : max_slots;
+}
+
 class NcVmmRange {
 public:
     NcVmmRange() = default;

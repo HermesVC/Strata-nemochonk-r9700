@@ -67,9 +67,9 @@ void nc_wide_read_rmsnorm(const float* streams, const float* d_read_param,
                           const __nv_bfloat16* norm_w, __nv_bfloat16* out,
                           int T, int H, int R, float eps, cudaStream_t stream,
                           bool prebaked = false, uint8_t* out_act_q8 = nullptr);
-// Two such reads of the same streams in one pass over them (safetensors parameters, no activation image)
+// Two such reads of the same streams in one pass over them (no activation image)
 struct NcWideRead { const float* param; const __nv_bfloat16* norm; __nv_bfloat16* out; };
-void nc_wide_read2_rmsnorm(const float* streams, const NcWideRead& a, const NcWideRead& b, int T, int H, int R, float eps, cudaStream_t stream);
+void nc_wide_read2_rmsnorm(const float* streams, const NcWideRead& a, const NcWideRead& b, int T, int H, int R, float eps, cudaStream_t stream, bool prebaked = false);
 
 void nc_wide_write(float* streams, const __nv_bfloat16* update,
                    const __nv_bfloat16* extra_update,
@@ -165,6 +165,7 @@ struct NcLinearWeight {
     const uint8_t*  p12_top = nullptr;
     const uint32_t* p12_row = nullptr;
     const uint32_t* p12_fix = nullptr;
+    NcQuantType     tile_type = NcQuantType::UNKNOWN;   // qtype == TILED: the GGUF type whose blocks nc_tq_pack laid out in raw
 };
 
 // Host copy of a packed matrix; the engine uploads the five parts.
@@ -193,7 +194,7 @@ void nc_linear_f32(cublasHandle_t handle,
                    const uint8_t* A_act_img = nullptr, uint8_t* act_scratch = nullptr,
                    size_t scratch_elems = 0);
 
-// The exact BF16 values of a losslessly packed matrix (FP8_B32, BF16_P12) for prompt GEMMs
+// The BF16 values of a packed matrix for prompt GEMMs: exact for FP8_B32 and BF16_P12, code x scale rounded once for TILED
 bool nc_can_unpack_linear_bf16(const NcLinearWeight& W);
 void nc_unpack_linear_bf16(const NcLinearWeight& W, __nv_bfloat16* dst_bf16, cudaStream_t stream);
 bool nc_can_cache_linear_bf16(const NcLinearWeight& W);
@@ -394,8 +395,39 @@ int nc_mxfp4_experts_tiled(const __nv_bfloat16* latent_in, const GpuExpertGroup*
                            __nv_bfloat16* latent_tiled, __nv_bfloat16* inter_scratch, int scratch_tasks, long long* accum_fixed,
                            int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream);
 void nc_moe_accum_to_f32(const long long* accum_fixed, float* latent_accum, int64_t n, cudaStream_t stream);
+// Its two parts that the kernels of nc_tile_kernels.cu share: the latents of the groups' tasks in tiles, and the end of the pass that starts at group a.
+void nc_moe_gather_tiled(const __nv_bfloat16* latent_in, const GpuExpertGroup* d_groups, int n_groups, const int32_t* d_group_tok_ids,
+                         __nv_bfloat16* latent_tiled, int task0, int latent_dim, cudaStream_t stream);
+inline int nc_moe_pass_end(const GpuExpertGroup* h_groups, int a, int n_groups, int scratch_tasks) {
+    int b = a + 1;
+    while (b < n_groups && ((h_groups[b].tok_offset + h_groups[b].count + 15) & ~15) - h_groups[a].tok_offset <= scratch_tasks) ++b;
+    return b;
+}
 // Unit test: counts[0] = positive floats whose activation differs from the exact path's, counts[1] = those that take the exact path.
 void nc_moe_activation_check(uint32_t* d_counts, float clamp_scale, cudaStream_t stream);
+
+// ---- GGUF weights through the matrix cores (nc_tile_kernels.cu): matrices laid out by nc_tq_pack (nc_tile_quant.hpp), RDNA4 only ----
+// No int8 activations and no rounded weights; sums over a token's experts in fixed point, so a result does not depend on the grouping, on the
+// order or on where an expert was read from.  NC_IQ_KERNEL=int8 keeps the K-quant kernels below.
+bool nc_tq_supported();
+// Prompt passes: the interface of nc_mxfp4_experts_tiled.
+int nc_tq_experts_tiled(NcQuantType q1, NcQuantType q2, const __nv_bfloat16* latent_in, const GpuExpertGroup* d_groups, const GpuExpertGroup* h_groups,
+                        int n_groups, const int32_t* d_group_tok_ids, const float* d_group_weights, __nv_bfloat16* latent_tiled,
+                        __nv_bfloat16* inter_scratch, int scratch_tasks, long long* accum_fixed, int latent_dim, int inter_dim, float clamp_scale,
+                        cudaStream_t stream);
+// Windows: groups of at most max_count <= 8 tokens, or the task packet of one token.  accum_fixed as above: zeroed by the caller.
+void nc_tq_experts_groups(NcQuantType q1, NcQuantType q2, const __nv_bfloat16* latent_in, const GpuExpertGroup* d_groups, int n_groups, int max_count,
+                          const int32_t* d_group_tok_ids, const float* d_group_weights, __nv_bfloat16* inter_scratch, long long* accum_fixed,
+                          int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream);
+void nc_tq_experts_packet(NcQuantType q1, NcQuantType q2, const __nv_bfloat16* latent_in, const uint8_t* const* d_w1_ptrs, const uint8_t* const* d_w2_ptrs,
+                          const int32_t* d_tok_idx, const float* d_weights, int n_tasks, __nv_bfloat16* inter_scratch, long long* accum_fixed,
+                          int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream);
+// Dense matrices (NcQuantType::TILED): products for any number of tokens, 8 at a time, and the BF16 matrix for a prompt GEMM.  Up to
+// kTqGemvTokens tokens the products read less memory than unpacking the matrix writes, and they round no weight.
+constexpr int kTqGemvTokens = 31;
+void nc_tq_gemv(const __nv_bfloat16* A, const NcLinearWeight& W, __nv_bfloat16* C, int M, cudaStream_t stream);
+void nc_tq_gemv(const __nv_bfloat16* A, const NcLinearWeight& W, float* C, int M, cudaStream_t stream);
+void nc_tq_unpack_bf16(const NcLinearWeight& W, __nv_bfloat16* dst, cudaStream_t stream);
 
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,

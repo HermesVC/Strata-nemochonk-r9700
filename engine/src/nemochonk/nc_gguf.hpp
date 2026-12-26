@@ -54,6 +54,7 @@ enum class NcQuantType : uint8_t {
     Q5_0      = 26,  // 32 elems, 22 B
     Q5_1      = 27,  // 32 elems, 24 B
     BF16_P12  = 28,  // in memory only: BF16 values in 12 bits, lossless (nc_kernels.cuh, NcLinearWeight)
+    TILED     = 29,  // in memory only: GGUF blocks in the order the matrix cores read them (nc_tile_quant.hpp)
     UNKNOWN   = 255
 };
 
