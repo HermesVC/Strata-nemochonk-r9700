@@ -8,7 +8,7 @@
 //   row part    [16 rows][2 .. 16 bytes]: the block scales
 //
 // so every load of a wave is one contiguous piece.  nc_tq_pack writes it from GGUF blocks; nc_tq_unpack_f32 decodes a record the way the
-// kernels do (unit tests and NC_CHECK_TILE_WEIGHTS=1 compare it with the GGUF decoder, value for value).
+// kernels do (the unit tests compare it with the GGUF decoder, value for value).
 #pragma once
 
 #include "nc_gguf.hpp"

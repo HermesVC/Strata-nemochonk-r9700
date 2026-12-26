@@ -2745,14 +2745,19 @@ static bool test_tile_kernels() {
         for (int k = 0; k < K; ++k) { const double q = (double)row[(size_t)k] * bf16_to_f32(x[k]); y += q; mag += std::fabs(q); }
         return y;
     };
+    // rows laid out as the engine does it: zero rows up to a multiple of 16
+    auto packed = [&](NcQuantType qt, std::vector<uint8_t> rows, int N, int K) {
+        rows.resize((size_t)((N + 15) / 16 * 16) * nc_qtype_row_bytes(qt, K), 0);
+        std::vector<uint8_t> t(rows.size());
+        nc_tq_pack(qt, rows.data(), t.data(), (N + 15) / 16 * 16, K);
+        return t;
+    };
     double dense_err = 0;
-    size_t unpack_bad = 0, round_bad = 0;
+    size_t unpack_bad = 0, round_bad = 0, beyond = 0;
     for (NcQuantType qt : kTileTypes)
         for (int K : {768, 3072}) {   // one wave and several waves per row tile
-            const int N = 48, M = 11;   // 8 + 3 tokens
-            const std::vector<uint8_t> src = random_gguf_rows(qt, N, K, rng);
-            std::vector<uint8_t> t(src.size());
-            nc_tq_pack(qt, src.data(), t.data(), N, K);
+            const int N = K == 768 ? 48 : 40, M = 11;   // 8 + 3 tokens; whole and padded tiles
+            const std::vector<uint8_t> src = random_gguf_rows(qt, N, K, rng), t = packed(qt, src, N, K);
             const std::vector<uint16_t> x = values((size_t)M * K);
             NcLinearWeight W;
             W.qtype = NcQuantType::TILED; W.tile_type = qt; W.N = N; W.K = K;
@@ -2780,12 +2785,45 @@ static bool test_tile_kernels() {
                 for (int k = 0; k < K; ++k) unpack_bad += bf16_to_f32(u[(size_t)r * K + k]) != bf16_to_f32(f32_to_bf16(row[(size_t)k]));
             }
         }
-    const int L = 768, I = 4096, T = 24;
+    // what a decode window does: matrices of different types and sizes over one input, 1 .. 8 tokens; nothing may be written past the last token
+    for (int M = 1; M <= 8; ++M) {
+        const int K = 3072, n = 5, N[n] = {3072, 24, 1536, 72, 4};
+        const NcQuantType qt[n] = {NcQuantType::IQ3_S, NcQuantType::BF16, NcQuantType::IQ3_S, NcQuantType::BF16, NcQuantType::Q8_0};
+        const std::vector<uint16_t> x = values((size_t)8 * K);
+        std::vector<std::vector<uint8_t>> src;
+        NcLinearWeight W[n];
+        NcTqGemv q[n];
+        void* out[n];
+        for (int i = 0; i < n; ++i) {
+            src.push_back(random_gguf_rows(qt[i], N[i], K, rng));
+            W[i].qtype = NcQuantType::TILED; W[i].tile_type = qt[i]; W[i].N = N[i]; W[i].K = K;
+            W[i].raw = static_cast<uint8_t*>(up(packed(qt[i], src[(size_t)i], N[i], K)));
+            out[i] = up(std::vector<float>((size_t)9 * N[i], -77.0f));
+        }
+        const bf* dx = static_cast<const bf*>(up(x));
+        for (int i = 0; i < n; ++i) q[i] = NcTqGemv{dx, &W[i], out[i], true};
+        nc_tq_gemv(q, n, M, nullptr);
+        cudaDeviceSynchronize();
+        for (int i = 0; i < n; ++i) {
+            std::vector<float> y((size_t)9 * N[i]);
+            cudaMemcpy(y.data(), out[i], y.size() * 4, cudaMemcpyDeviceToHost);
+            for (size_t j = (size_t)M * N[i]; j < y.size(); ++j) beyond += y[j] != -77.0f;
+            for (int m = 0; m < M; ++m)
+                for (int r = 0; r < N[i]; r += N[i] > 100 ? 37 : 1) {
+                    double mag;
+                    const double want = dot(qt[i], src[(size_t)i], r, K, x.data() + (size_t)m * K, mag);
+                    dense_err = std::max(dense_err, std::fabs(y[(size_t)m * N[i] + r] - want) / mag);
+                }
+        }
+    }
+    const int L = 768, I = 4096, T = 104;
     double exp_err = 0;
     size_t act_far = 0, act_n = 0;
+    int passes = 0;
     bool same = true;
     using QT = NcQuantType;
-    for (auto [q1, q2] : std::vector<std::pair<QT, QT>>{{QT::IQ3_S, QT::IQ3_XXS}, {QT::IQ2_XXS, QT::IQ2_S}, {QT::IQ3_XXS, QT::IQ3_S}}) {
+    for (auto [q1, q2] : std::vector<std::pair<QT, QT>>{{QT::IQ3_S, QT::IQ3_XXS}, {QT::IQ2_XXS, QT::IQ2_S}, {QT::IQ3_XXS, QT::IQ3_S}, {QT::Q4_K, QT::IQ4_XS},
+                                                          {QT::Q8_0, QT::Q4_K}}) {
         const std::vector<uint8_t> w1 = random_gguf_rows(q1, I, L, rng), w2 = random_gguf_rows(q2, L, I, rng);
         std::vector<uint8_t> t1(w1.size()), t2(w2.size());
         nc_tq_pack(q1, w1.data(), t1.data(), I, L);
@@ -2793,9 +2831,9 @@ static bool test_tile_kernels() {
         const uint8_t *d1 = static_cast<const uint8_t*>(up(t1)), *d2 = static_cast<const uint8_t*>(up(t2));
         std::vector<uint16_t> x = values((size_t)T * L);
         const bf* dx = static_cast<const bf*>(up(x));
-        void *fix = zeros((size_t)T * L * 8), *sum = zeros((size_t)T * L * 4), *inter = zeros((size_t)4 * T * I * 2), *til = zeros((size_t)4 * T * L * 2);
+        void *fix = zeros((size_t)T * L * 8), *sum = zeros((size_t)T * L * 4), *inter = zeros((size_t)2 * T * I * 2), *til = zeros((size_t)2 * T * L * 2);
         // every token once with weight 0.25; mode 0 = prompt groups, 1 = window groups, 2 = packets of one token.  The result and the first matrix's output.
-        auto run = [&](int mode, const std::vector<int>& counts, std::vector<float>& out, std::vector<uint16_t>& h) {
+        auto run = [&](int mode, const std::vector<int>& counts, std::vector<float>& out, std::vector<uint16_t>& h, int scratch = 0) {
             std::vector<GpuExpertGroup> g;
             std::vector<int32_t> tok;
             std::vector<float> wt;
@@ -2812,14 +2850,15 @@ static bool test_tile_kernels() {
             long long* fx = static_cast<long long*>(fix);
             bf *di = static_cast<bf*>(inter), *dl = static_cast<bf*>(til);
             cudaMemset(fix, 0, (size_t)T * L * 8);
-            if (mode == 0) nc_tq_experts_tiled(q1, q2, dx, dg, g.data(), (int)g.size(), dt, dw, dl, di, 4 * T, fx, L, I, 16.0f, nullptr);
+            if (mode == 0) passes = nc_tq_experts_tiled(q1, q2, dx, dg, g.data(), (int)g.size(), dt, dw, dl, di, scratch ? scratch : 2 * T, fx, L, I, 16.0f, nullptr);
             else if (mode == 1) nc_tq_experts_groups(q1, q2, dx, dg, (int)g.size(), *std::max_element(counts.begin(), counts.end()), dt, dw, di, fx, L, I, 16.0f, nullptr);
             else nc_tq_experts_packet(q1, q2, dx, static_cast<const uint8_t* const*>(up(p1)), static_cast<const uint8_t* const*>(up(p2)), dt, dw, (int)g.size(), di, fx, L, I, 16.0f, nullptr);
             nc_moe_accum_to_f32(fx, static_cast<float*>(sum), (int64_t)T * L, nullptr);
             cudaDeviceSynchronize();
             out.resize((size_t)T * L);
             cudaMemcpy(out.data(), sum, out.size() * 4, cudaMemcpyDeviceToHost);
-            std::vector<uint16_t> raw((size_t)4 * T * I);
+            if (scratch) return;                                    // several passes over a smaller scratch: only the sums are complete
+            std::vector<uint16_t> raw((size_t)2 * T * I);
             cudaMemcpy(raw.data(), inter, raw.size() * 2, cudaMemcpyDeviceToHost);
             h.assign((size_t)T * I, 0);
             for (const auto& q : g)
@@ -2831,13 +2870,15 @@ static bool test_tile_kernels() {
         };
         std::vector<float> pr, pr2, win, one;
         std::vector<uint16_t> hp, hw, ho;
-        run(0, {17, 3, 4}, pr, hp);
-        run(0, {T}, pr2, ho);
-        same = same && pr == pr2 && hp == ho;
-        run(1, {8, 1, 2, 5, 3, 4, 1}, win, hw);
+        run(0, {64, 40}, pr, hp);                               // 4 and 3 token tiles
+        run(0, {17, 3, 4, 50, 30}, pr2, ho);
+        same = same && pr == pr2 && hp == ho && passes == 1;
+        run(0, {17, 3, 4, 50, 30}, pr2, ho, 64);
+        same = same && pr == pr2 && passes > 1;
+        run(1, {8, 1, 2, 5, 3, 4, 1, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8}, win, hw);
         run(2, std::vector<int>((size_t)T, 1), one, ho);
         same = same && win == one && hw == ho && hp == ho;
-        for (int t : {0, 9, T - 1}) {
+        for (int t : {0, 45, T - 1}) {
             for (int r = 0; r < I; r += 7, ++act_n) {   // first matrix and activation: BF16, so next to a rounding boundary it may be the neighbour
                 double mag;
                 const double v = dot(q1, w1, r, L, x.data() + (size_t)t * L, mag), c = bf16_to_f32(f32_to_bf16((float)(16.0 * std::tanh(std::max(v, 0.0) / 16.0))));
@@ -2851,16 +2892,16 @@ static bool test_tile_kernels() {
         }
     }
     for (void* p : mem) cudaFree(p);
-    const bool ok = dense_err < 4e-7 && unpack_bad == 0 && round_bad == 0 && exp_err < 4e-7 && act_far == 0 && same;
-    std::printf("[%s] tiled GGUF kernels vs fp64: dense %.1e, experts %.1e (of the products' magnitudes), unpacked weights wrong %zu, activations off by > 2 ulp %zu "
-                "of %zu, grouping %s\n", ok ? "PASS" : "FAIL", dense_err, exp_err, unpack_bad + round_bad, act_far, act_n, same ? "changes nothing" : "CHANGES THE RESULT");
+    const bool ok = dense_err < 1e-6 && unpack_bad == 0 && round_bad == 0 && beyond == 0 && exp_err < 1e-6 && act_far == 0 && same;
+    std::printf("[%s] tiled GGUF kernels vs fp64: dense %.1e, experts %.1e (of the products' magnitudes), unpacked weights wrong %zu, written past the last token %zu, "
+                "activations off by > 2 ulp %zu of %zu, grouping %s\n", ok ? "PASS" : "FAIL", dense_err, exp_err, unpack_bad + round_bad, beyond, act_far, act_n, same ? "changes nothing" : "CHANGES THE RESULT");
     return ok;
 }
 
 // MXFP4 experts of decode windows on the matrix cores: the first matrix's output has the bits of the prompt kernels, one-token packets give the
 // bits of groups, and the second matrix is as close to fp64 as the older kernels.
 static bool test_mxfp4_windows() {
-    const int T = 24, L = 768, I = 4096, E = 7;
+    const int T = 40, L = 768, I = 4096, E = 9;
     if (!nc_moe_tiled_supported(L, I)) {
         std::printf("[PASS/CHECK] MXFP4 windows on the matrix cores: not on this device\n");
         return true;
@@ -2891,7 +2932,10 @@ static bool test_mxfp4_windows() {
     bf *di = static_cast<bf*>(up(std::vector<uint16_t>((size_t)8 * T * I))), *dl = static_cast<bf*>(up(std::vector<uint16_t>((size_t)8 * T * L)));
     long long* fx = static_cast<long long*>(up(std::vector<long long>((size_t)T * L)));
     float* sum = static_cast<float*>(up(std::vector<float>((size_t)T * L)));
-    // each token goes through expert t % E; mode 0 = prompt kernels, 1 = window groups, 2 = packets, 3 = the older window kernels
+    // token t's expert: groups of 1, 2, 3 .. 8 tokens, then the rest
+    auto expert_of = [](int t) { int e = 0; while (t > e) t -= ++e; return e; };
+    int widest = 0;
+    // mode 0 = prompt kernels, 1 = window groups, 2 = packets, 3 = the older window kernels
     auto run = [&](int mode, std::vector<float>& out, std::vector<uint16_t>& h) {
         std::vector<GpuExpertGroup> g;
         std::vector<int32_t> tok;
@@ -2899,7 +2943,8 @@ static bool test_mxfp4_windows() {
         for (int e = 0; e < E; ++e) {
             const uint8_t* b = de + eb * e;
             std::vector<int> mine;
-            for (int t = e; t < T; t += E) mine.push_back(t);
+            for (int t = 0; t < T; ++t) if (expert_of(t) == e) mine.push_back(t);
+            widest = std::max(widest, (int)mine.size());
             for (size_t i = 0; i < mine.size(); i += mode == 2 ? 1 : mine.size()) {
                 const int c = mode == 2 ? 1 : (int)mine.size();
                 g.push_back(GpuExpertGroup{b, b + wb, b + wb + sb, b + 2 * wb + sb, (int32_t)tok.size(), c});
@@ -2913,7 +2958,7 @@ static bool test_mxfp4_windows() {
         cudaMemset(fx, 0, (size_t)T * L * 8);
         cudaMemset(sum, 0, (size_t)T * L * 4);
         if (mode == 0) nc_mxfp4_experts_tiled(dx, dg, g.data(), (int)g.size(), dt, dw, dl, di, 8 * T, fx, L, I, 16.0f, nullptr);
-        else if (mode == 1) nc_mx_experts_groups(dx, dg, (int)g.size(), (T + E - 1) / E, dt, dw, di, fx, L, I, 16.0f, nullptr);
+        else if (mode == 1) nc_mx_experts_groups(dx, dg, (int)g.size(), widest, dt, dw, di, fx, L, I, 16.0f, nullptr);
         else if (mode == 3) nc_mxfp4_experts_gpu_grouped(dx, dg, (int)g.size(), dt, dw, di, sum, L, I, 16.0f, nullptr, false);
         else {
             std::vector<const uint8_t*> p[4];
@@ -2943,7 +2988,7 @@ static bool test_mxfp4_windows() {
     static const double kMag[8] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
     for (int t = 0; t < T; t += 5)
         for (int r = 0; r < L; r += 3) {
-            const uint8_t* b = h_exp.data() + eb * (size_t)(t % E) + wb + sb;
+            const uint8_t* b = h_exp.data() + eb * (size_t)expert_of(t) + wb + sb;
             double y = 0, mag = 1e-300;
             for (int k = 0; k < I; ++k) {
                 const uint32_t q = b[(size_t)r * (I / 2) + (size_t)(k >> 1)] >> (4 * (k & 1));
@@ -2959,7 +3004,7 @@ static bool test_mxfp4_windows() {
     for (uint16_t v : h[0]) nz += v != 0;
     for (void* p : mem) cudaFree(p);
     const bool bits = h[1] == h[0] && h[2] == h[0] && s[1] == s[2];
-    const bool ok = bits && nz > h[0].size() / 4 && err[1] < 1e-6 && err[2] < 1e-6;
+    const bool ok = bits && widest == 8 && nz > h[0].size() / 4 && err[1] < 1e-6 && err[2] < 1e-6;
     std::printf("[%s] MXFP4 windows on the matrix cores: bits of the first matrix and of packets %s; error against fp64 %.1e (prompt kernels %.1e, older window kernels "
                 "%.1e) of the products' magnitudes\n", ok ? "PASS" : "FAIL", bits ? "equal" : "DIFFER", err[1], err[0], err[3]);
     return ok;

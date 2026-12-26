@@ -476,7 +476,7 @@ struct GemvJob {
     bool f32;                // C is float, else BF16
 };
 constexpr int kMaxGemvJobs = 8;
-struct GemvJobs { GemvJob j[kMaxGemvJobs]; int n; };
+struct GemvJobs { GemvJob j[kMaxGemvJobs]; int n, M; };   // M <= NT: the tokens there are
 
 template <NcQuantType QT, int NT>
 __global__ void __launch_bounds__(256) k_tile_gemv(GemvJobs jobs) {
@@ -494,7 +494,7 @@ __global__ void __launch_bounds__(256) k_tile_gemv(GemvJobs jobs) {
     const int w8 = threadIdx.x >> 5, wave = ((int)blockIdx.x - q.first) * 8 + w8, tile = wave / q.nseg, seg = wave % q.nseg, row = tile * 16 + l16;
     const bool live = tile * 16 < q.N;                            // whole waves: the rows up to a multiple of 16 exist, as zeros
     if (live) {
-        const ActPlain act{reinterpret_cast<const b8_t*>(q.A + (int64_t)(l16 < NT ? l16 : 0) * q.K + seg * nrec * kTqCols) + half};
+        const ActPlain act{reinterpret_cast<const b8_t*>(q.A + (int64_t)(l16 < jobs.M ? l16 : 0) * q.K + seg * nrec * kTqCols) + half};
         gbyte rec[1] = {(gbyte)q.W + ((size_t)tile * q.nseg + seg) * nrec * nc_tq_record_bytes(QT)};
         float acc[1][1][NT];
         zero(acc);
@@ -508,6 +508,7 @@ __global__ void __launch_bounds__(256) k_tile_gemv(GemvJobs jobs) {
     if (!live || half != 0 || seg != 0 || row >= q.N) return;
     #pragma unroll
     for (int i = 0; i < NT; ++i) {
+        if (i >= jobs.M) break;                                   // the output has room for M rows only
         float v = part[w8][l16][i];
         for (int s = 1; s < q.nseg; ++s) v += part[w8 + s][l16][i];
         if (q.f32) static_cast<float*>(q.C)[(int64_t)i * q.N + row] = v;
@@ -561,7 +562,7 @@ template <class F> bool with_type(NcQuantType qt, F&& fn) {
         default: std::fprintf(stderr, "[nc] ERROR: no tiled kernel for %s\n", nc_qtype_name(qt)); return false;
     }
 }
-template <class F> void with_tokens(int n, F&& fn) {   // the smallest compiled token count that holds n <= 8
+template <class F> void with_tokens(int n, F&& fn) {   // the smallest compiled token count that holds n; 8 for more
     if (n <= 1) fn(std::integral_constant<int, 1>{});
     else if (n <= 2) fn(std::integral_constant<int, 2>{});
     else if (n <= 4) fn(std::integral_constant<int, 4>{});
@@ -586,7 +587,7 @@ template <class TASKS>
 void run_window(NcQuantType q1, NcQuantType q2, const __nv_bfloat16* latent_in, TASKS tasks, int n, int max_tokens, const int32_t* tok_ids, const float* weights,
                 __nv_bfloat16* inter_scratch, long long* accum_fixed, int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream) {
     const float inv = 1.0f / clamp_scale;
-    const int seg2 = std::max(1, std::min(8, inter_dim / kTqCols / 4));   // 4 records per wave
+    const int seg2 = inter_dim % 1024 == 0 ? std::min(8, inter_dim / 1024) : 1;   // 4 records per wave
     with_tokens(max_tokens, [&](auto nt) {
         constexpr int NT = decltype(nt)::value;
         with_type(q1, [&](auto t) {
@@ -656,21 +657,16 @@ void nc_tq_experts_packet(NcQuantType q1, NcQuantType q2, const __nv_bfloat16* l
 
 static void tq_gemv_launch(NcQuantType type, const GemvJobs& jobs, int blocks, int M, cudaStream_t stream) {
     with_type(type, [&](auto t) {
-        auto run = [&](auto nt, int m) {   // tokens m .. m + NT - 1
+        for (int m = 0; m < M; m += 8) with_tokens(M - m, [&](auto nt) {
             GemvJobs at = jobs;
+            at.M = std::min(M - m, 8);
             for (int i = 0; i < at.n; ++i) {
                 GemvJob& j = at.j[i];
                 j.A += (int64_t)m * j.K;
                 j.C = static_cast<char*>(j.C) + (int64_t)m * j.N * (j.f32 ? 4 : 2);
             }
             k_tile_gemv<decltype(t)::value, decltype(nt)::value><<<blocks, 256, 0, stream>>>(at);
-        };
-        int m = 0;   // the outputs have room for M rows only: exact token counts
-        for (; M - m >= 8; m += 8) run(std::integral_constant<int, 8>{}, m);
-        if (M - m >= 4) { run(std::integral_constant<int, 4>{}, m); m += 4; }
-        if (M - m == 3) { run(std::integral_constant<int, 3>{}, m); m += 3; }
-        if (M - m == 2) { run(std::integral_constant<int, 2>{}, m); m += 2; }
-        if (M - m == 1) run(std::integral_constant<int, 1>{}, m);
+        });
     });
 }
 void nc_tq_gemv(const NcTqGemv* q, int n, int M, cudaStream_t stream) {

@@ -2905,27 +2905,27 @@ struct NcEngine::Impl {
         linear(g, shortcut_in, m.down_proj, g.d_latent_in, T, shortcut_q8);
         prof3(NcTag::RouterDownProj, nc_prof_weight_bytes(m.down_proj));
         uint8_t* lat_q8_out = (T == 1 && m.is_kquant) ? g.d_moe_lat_q8 : nullptr;
-        nc_bf16_to_f32(g.d_latent_in, d_latf, (int64_t)T * L, g.stream, lat_q8_out);
+        const size_t lat_b = m.tiled ? 0 : (size_t)L * sizeof(float);   // the CPU experts' input: tiled layers have none
+        if (!m.tiled) nc_bf16_to_f32(g.d_latent_in, d_latf, (int64_t)T * L, g.stream, lat_q8_out);
 
         if (g.use_map(T, GpuCtx::MAP_ROUTER)) {
             // the router's output into mapped memory, then the sequence word sync_and_dispatch_moe waits for (GpuCtx::mapped)
             NcCopySegs cs;
             if (single_d2h) {
-                cs.add(g.d_router_d2h, g.dm(g.map_router), 128u + (size_t)L * sizeof(float));
+                cs.add(g.d_router_d2h, g.dm(g.map_router), 128u + lat_b);
             } else {
                 cs.add(g.d_topk_ids, g.dm(g.map_router), (size_t)T * K * sizeof(int32_t));
                 cs.add(g.d_topk_wts, g.dm(g.map_router + g.map_router_wts), (size_t)T * K * sizeof(float));
-                cs.add(g.d_latent_in_f32, g.dm(g.map_router + g.map_router_lat), (size_t)T * L * sizeof(float));
+                if (lat_b) cs.add(g.d_latent_in_f32, g.dm(g.map_router + g.map_router_lat), T * lat_b);
             }
             nc_copy_segments(cs, g.stream, reinterpret_cast<unsigned int*>(g.dm(g.map_flag)), ++g.map_seq);
             if (g.map_flush & 2u) submit_queued(g);
         } else if (single_d2h) {
-            cudaMemcpyAsync(g.h_router_d2h, g.d_router_d2h, 128u + (size_t)L * sizeof(float),
-                            cudaMemcpyDeviceToHost, g.stream);
+            cudaMemcpyAsync(g.h_router_d2h, g.d_router_d2h, 128u + lat_b, cudaMemcpyDeviceToHost, g.stream);
         } else {
             cudaMemcpyAsync(g.h_topk_ids, g.d_topk_ids, (size_t)T * K * sizeof(int32_t), cudaMemcpyDeviceToHost, g.stream);
             cudaMemcpyAsync(g.h_topk_wts, g.d_topk_wts, (size_t)T * K * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
-            cudaMemcpyAsync(g.h_latent_in, g.d_latent_in_f32, (size_t)T * L * sizeof(float), cudaMemcpyDeviceToHost, g.stream);
+            if (lat_b) cudaMemcpyAsync(g.h_latent_in, g.d_latent_in_f32, T * lat_b, cudaMemcpyDeviceToHost, g.stream);
         }
         if (!g.use_map(T, GpuCtx::MAP_ROUTER)) cudaEventRecord(g.ev_router, g.stream);
         if (window_fixed(m, T)) cudaMemsetAsync(g.d_latent_fixed, 0, (size_t)T * L * sizeof(long long), g.stream);
@@ -2968,7 +2968,7 @@ struct NcEngine::Impl {
 
     // The router output of this layer (queue_moe_router): from mapped memory to the host buffers the plan and the CPU experts read
     // (ordinary cached pages: the CPU experts read the latent many times).
-    void wait_router_mapped(GpuCtx& g, int T, bool single_d2h, int K, int L) {
+    void wait_router_mapped(GpuCtx& g, int T, bool single_d2h, int K, int L) {   // L = 0: without the latents
         wait_word(g, g.map_seq);
         if (single_d2h) {
             std::memcpy(g.h_router_d2h, g.hm(g.map_router), 128u + (size_t)L * sizeof(float));
@@ -3007,7 +3007,7 @@ struct NcEngine::Impl {
         const bool map_tasks = g.use_map(T, GpuCtx::MAP_TASKS);  // the expert task list
         const int64_t t_wait0 = tr ? NcProfiler::now() : 0;
         if (map) {
-            wait_router_mapped(g, T, T == 1 && K <= GpuTaskPacket::MAX_K && g.h_router_d2h != nullptr, K, L);
+            wait_router_mapped(g, T, T == 1 && K <= GpuTaskPacket::MAX_K && g.h_router_d2h != nullptr, K, m.tiled ? 0 : L);
         } else {
             cudaEventSynchronize(g.ev_router);
         }
@@ -4542,19 +4542,24 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         // h_promo_ring is allocated after MoE layer metadata is loaded (to match max per-layer m.eb.total())
     }
 
-    if (impl_->is_gguf && n_gpus == 1 && opts.peer_device < 0 && opts.prefill_experts_gpu && opts.prefill_stage_slots != 0 && nc_tq_supported()) {
-        // every trunk expert must be of a type the tiled kernels know: they replace the whole int8 path, not a part of it
-        int fits = 0, moe = 0;
-        for (const auto& kv : impl_->gguf.tensors()) {
-            const bool up = kv.first.find(".ffn_up_exps.weight") != std::string::npos, down = kv.first.find(".ffn_down_exps.weight") != std::string::npos;
-            if (!up && !down) continue;
-            ++moe;
-            fits += nc_tq_fits(kv.second.qtype, up ? cfg_.expert_hidden_dim : cfg_.expert_latent_dim, up ? cfg_.expert_latent_dim : cfg_.expert_hidden_dim);
-        }
-        impl_->tile_gguf = moe > 0 && fits == moe;
-        if (moe > 0 && fits != moe && !opts.quiet)
-            std::fprintf(stderr, "[nc] %d of %d expert tensors have a type without matrix-core kernels: this file runs on the K-quant kernels (int8 activations)\n",
-                         moe - fits, moe);
+    if (impl_->is_gguf) {
+        // The tiled kernels replace the whole int8 path, not a part of it: every trunk expert must have a type they know.
+        int fits = 0, kquant = 0, moe = 0;
+        for (int b = 0; b < cfg_.num_blocks(); ++b)
+            for (const bool up : {true, false}) {
+                const GgufTensorInfo* ti = impl_->gguf.find("blk." + std::to_string(b) + (up ? ".ffn_up_exps.weight" : ".ffn_down_exps.weight"));
+                if (!ti) continue;
+                ++moe;
+                kquant += nc_qtype_is_kquant(ti->qtype);
+                fits += nc_tq_fits(ti->qtype, up ? cfg_.expert_hidden_dim : cfg_.expert_latent_dim, up ? cfg_.expert_latent_dim : cfg_.expert_hidden_dim);
+            }
+        const char* why = !nc_tq_supported()                                  ? "this card or NC_IQ_KERNEL=int8"
+                          : n_gpus != 1 || opts.peer_device >= 0              ? "more than one GPU"
+                          : !opts.prefill_experts_gpu || opts.prefill_stage_slots == 0 ? "no staging area (--prefill-experts, --prefill-stage-slots)"
+                          : fits != moe                                       ? "expert types without such kernels" : nullptr;
+        impl_->tile_gguf = why == nullptr && moe > 0;
+        if (why && kquant > 0)
+            std::fprintf(stderr, "[nc] warning: this GGUF runs on the K-quant kernels, which round activations to int8, not on the matrix cores: %s\n", why);
     }
 
     impl_->p2p_pair.assign((size_t)n_gpus, false);
@@ -4825,9 +4830,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
             if (!(g.d_act_q8       = g.dev_alloc<uint8_t>((size_t)6 * nc_act_img_col_bytes(max_act_k), err))) return false;
         }
         if (impl_->is_gguf && (!impl_->tile_gguf || impl_->has_mtp_gguf || cfg_.gguf_mtp_block >= 0)) {   // int8 images for K-quant experts
-            if (!(g.d_moe_lat_q8   = g.dev_alloc<uint8_t>((size_t)Tmax * nc_act_img_col_bytes(L), err))) return false;
-            if (!(g.d_moe_glat_q8  = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(L), err))) return false;
-            if (!(g.d_moe_inter_q8 = g.dev_alloc<uint8_t>((size_t)Tmax * K * nc_act_img_col_bytes(I), err))) return false;
+            const int Tq = impl_->tile_gguf ? GpuCtx::MAPPED_MAX_T : Tmax;   // beside a tiled trunk only the draft layer can need them
+            if (!(g.d_moe_lat_q8   = g.dev_alloc<uint8_t>((size_t)Tq * nc_act_img_col_bytes(L), err))) return false;
+            if (!(g.d_moe_glat_q8  = g.dev_alloc<uint8_t>((size_t)Tq * K * nc_act_img_col_bytes(L), err))) return false;
+            if (!(g.d_moe_inter_q8 = g.dev_alloc<uint8_t>((size_t)Tq * K * nc_act_img_col_bytes(I), err))) return false;
         }
 
         NC_CUDA_CHECK(cudaMallocHost(&g.h_topk_ids, (size_t)Tmax * K * sizeof(int32_t)));
@@ -5281,13 +5287,17 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         int stage_slots = 0;
         // tiled experts never run on the CPU: decode windows need the area even where the cache misses few experts
         const int stage_floor = impl_->tile_gguf ? GpuCtx::MIN_WINDOW_STAGE : 0;
+        // the most experts a layer can lack: those the cache does not hold and, for tiled ones (no other place to run), a promotion batch in flight
+        auto can_miss = [&](int fewest) {
+            return std::min(cfg_.num_experts, cfg_.num_experts - fewest + (impl_->tile_gguf ? MoeLayerWeights::MAX_PROMO_BATCH : 0));
+        };
         if (opts.prefill_experts_gpu && !gpu_moes.empty()) {
             for (auto& pr : gpu_moes) if (!pr.first->is_kquant) stage_slot_b = std::max(stage_slot_b, pr.first->eb.total());
             if (stage_slot_b > 0 && opts.prefill_stage_slots >= 0) {
                 stage_slots = std::min(opts.prefill_stage_slots, cfg_.num_experts);
             } else if (stage_slot_b > 0) {
                 for (int it = 0; it < 8; ++it) {
-                    const int want = cfg_.num_experts - fewest_slots(slots_for((size_t)stage_slots * stage_slot_b));
+                    const int want = can_miss(fewest_slots(slots_for((size_t)stage_slots * stage_slot_b)));
                     if (want <= stage_slots) break;
                     stage_slots = want;
                 }
@@ -5332,7 +5342,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
         if (stage_slots > 0) {
             // no layer misses more experts than the cache does not hold (at its fewest: the elastic floor)
-            stage_slots = std::min(stage_slots, std::max(stage_floor, cfg_.num_experts - fewest_slots(slots_per_layer)));
+            stage_slots = std::min(stage_slots, std::max(stage_floor, can_miss(fewest_slots(slots_per_layer))));
             if (stage_slots > 0) {
                 g.d_stage_pool = g.dev_alloc<uint8_t>((size_t)stage_slots * stage_slot_b, err);
                 if (!g.d_stage_pool) return false;
@@ -5350,10 +5360,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_stage, cudaEventDisableTiming));
             }
         }
-        if (g.stage_slots < stage_floor || (impl_->tile_gguf && g.stage_slots < cfg_.num_experts - fewest_slots(slots_per_layer))) {
+        if (impl_->tile_gguf && g.stage_slots < std::max(stage_floor, can_miss(fewest_slots(slots_per_layer)))) {
             // these experts run on the GPU only, so the staging area must hold every expert a layer can miss
             err = "the staging area holds " + std::to_string(g.stage_slots) + " experts, a layer can miss " +
-                  std::to_string(cfg_.num_experts - fewest_slots(slots_per_layer)) + ": use a smaller --ctx or --prefill-stage-slots auto (NC_IQ_KERNEL=int8: the K-quant kernels)";
+                  std::to_string(can_miss(fewest_slots(slots_per_layer))) + ": use a smaller --ctx or --prefill-stage-slots auto (NC_IQ_KERNEL=int8: the K-quant kernels)";
             return false;
         }
         if (g.super_tokens > 0 && g.stage_group_slots == 0)
