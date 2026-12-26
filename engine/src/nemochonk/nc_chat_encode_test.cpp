@@ -51,8 +51,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::vector<int> ids;
-        std::vector<std::string> image_urls;
-        if (!nc_build_chat_prompt(request, tokenizer, "low", ids, &image_urls, err)) {
+        if (!nc_build_chat_prompt(request, tokenizer, "low", ids, err)) {
             std::cout << "ERR " << err << '\n';
             return 1;
         }

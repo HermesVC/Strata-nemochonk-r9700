@@ -1563,6 +1563,8 @@ class StrataEngine:
             seed = sampling.get("seed")
             if isinstance(seed, int) and not isinstance(seed, bool) and seed > 0:
                 keys += f" seed={seed}"
+            for path in sampling.get("strata_nemochonk_images") or []:
+                keys += " image=" + hy4_kind.encode_path(path)
             return keys
         if ling32:
             # Ling-3.2-Air (serve/ling32_kind.py): the GEN keys it takes are temperature, top_p, top_k and seed; anything else is `ERR unsupported key` (a request that asks for min_p
@@ -5148,7 +5150,8 @@ class Service:
         or an in-process Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 (strata-q4-lite) engine that reported `images=1`."""
         if self.vision is not None:
             return True
-        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
+        return bool((self.hy4 or self.inkling or getattr(self, "ling32", False) or self.nemochonk) and
+                    (getattr(self.engine, "info", None) or {}).get("images") in (1, "1"))
 
     def inkling_default_budget(self, effort) -> int:
         """Inkling's default thinking budget at a level: STRATA_INKLING_THINKING_BUDGET (or the config's inkling_thinking_budget) names one number
@@ -6015,7 +6018,7 @@ class Service:
                 "ram": {"used_gib": scaled(hw.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
-    def render_prompt(self, messages, tools, kwargs) -> str:
+    def render_prompt(self, messages, tools, kwargs, picture_data=None, image_sink=None) -> str:
         """The template rendered.  #458: with `effort_end`, a request with a non-default effort (low, medium or no
         thinking) is rendered as a default one up to the answer - the same prompt start, so the conversation cache
         keeps it - and its effort follows in a short system turn right before the answer (thinking off: the template's
@@ -6026,7 +6029,11 @@ class Service:
             return self.template.render(messages, tools=tools, **ling32_dialect.template_kwargs(kwargs))
         if getattr(self, "nemochonk", False):         # Mistral 5 NemoChonk: Tekken v15 prompt format (serve/nemochonk_dialect.py)
             effort = "none" if kwargs.get("enable_thinking") is False else (kwargs.get("reasoning_effort") or "low")
-            return nemochonk_dialect.render_v15_prompt(messages, tools=tools, reasoning_effort=str(effort))
+            if images_of(messages) and picture_data is None:
+                picture_data = self._nc_picture_data(messages)
+            return nemochonk_dialect.render_v15_prompt(
+                messages, tools=tools, reasoning_effort=str(effort), picture_data=picture_data,
+                image_sink=image_sink, image_config=getattr(self.tok, "image_config", None))
         if getattr(self, "family", None) == "qwen4":   # Qwen4-35B-A3B: its own levels (serve/qwen4_dialect.py); the history is at the request's level, no effort-end rewrite
             return self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
         if self.inkling:                               # Inkling-2-Mini: the request's thinking level reaches the template; level 0 skips the thinking turn at the prompt boundary (#6612, #6620, #6627)
@@ -6054,14 +6061,73 @@ class Service:
         tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
 
-    def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
+    def _nc_tool_image_notes(self, messages):
+        """Keep the existing tool-picture fallback when this engine has no vision."""
+        out = []
+        for message in messages:
+            content = message.get("content")
+            if message.get("role") == "tool" and isinstance(content, list):
+                parts = []
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") in ("image", "image_url", "input_image"):
+                        parts.append({"type": "text", "text": "[image omitted: this server has no image encoder]"})
+                    else:
+                        parts.append(part)
+                message = {**message, "content": parts}
+            out.append(message)
+        return out
+
+    def _nc_picture_data(self, messages, cancel=None, fetched=None):
+        sources = images_of(messages)
+        if not sources:
+            return {}
+        if not self.has_vision():
+            raise ValueError(nemochonk_kind.NO_IMAGES_REPLY)
+        data_by_source = {}
+        for source in sources:
+            if source in data_by_source:
+                continue
+            if cancel is not None and cancel.is_set():
+                raise ClientGone()
+            try:
+                if isinstance(source, bytes):
+                    raw = source
+                elif fetched is not None and source in fetched:
+                    raw = fetched[source]
+                elif isinstance(source, str) and source.startswith(("http://", "https://")):
+                    if self.offline:
+                        raise ValueError("offline mode cannot download an image URL")
+                    raw = Vision.download(source)
+                else:
+                    raw = Vision.load(source)
+                data_by_source[source] = Vision.normalize(raw)
+            except (ValueError, OSError, RuntimeError) as error:
+                raise ValueError(f"the picture could not be read ({error})") from error
+        return data_by_source
+
+    def encode_prompt(self, messages, tools, kwargs, store: bool = True, picture_data=None) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
+        image_sink = None
+        fetched = None
+        if self.nemochonk:
+            if picture_data is None:
+                fetched = self._note_unreadable_tool_images(messages)
+            if not self.has_vision():
+                messages = self._nc_tool_image_notes(messages)
+            if images_of(messages) and not self.has_vision():
+                raise ValueError(nemochonk_kind.NO_IMAGES_REPLY)
+            if images_of(messages):
+                if picture_data is None:
+                    picture_data = self._nc_picture_data(messages, fetched=fetched)
+                image_sink = []
+            self.embeddings.nc_data = picture_data or {}
+            self.embeddings.nc_sources = image_sink
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
-        prompt = self.render_prompt(marked, marked_tools, kwargs)
+        prompt = self.render_prompt(marked, marked_tools, kwargs, picture_data=picture_data, image_sink=image_sink)
         plain = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
@@ -6105,21 +6171,36 @@ class Service:
                     try:
                         if cancel is not None and cancel.is_set():
                             raise ClientGone()
-                        if self.offline and src.startswith(("http://", "https://")):
-                            raise ValueError("offline mode cannot download an image URL")
-                        if src.startswith(("http://", "https://")):
-                            src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
-                        if self.vision is not None:
-                            with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
-                                if retained is not None and isinstance(self.vision, Vision):
-                                    # Begin retention in FIFO order without holding the encoder lock between phases.
-                                    retained.enter_context(self.vision.retain_cache())
-                                    retained = None
-                                self._vision_up()         # an elastic encoder is not running until a picture needs it
-                                self.vision.encode(src)
+                        if self.nemochonk:
+                            if isinstance(src, bytes):
+                                raw = src
+                            elif item["source"] in fetched:
+                                raw = fetched[item["source"]]
+                            elif isinstance(src, str) and src.startswith(("http://", "https://")):
+                                if self.offline:
+                                    raise ValueError("offline mode cannot download an image URL")
+                                raw = Vision.download(src)
+                            else:
+                                raw = Vision.load(src)
+                            data = Vision.normalize(raw)
+                            nemochonk_dialect._image_block(data, getattr(self.tok, "image_config", None))
+                            fetched[item["source"]] = data
                         else:
-                            # Hy4-Flash in-process vision: validate readability without invoking a sidecar encoder
-                            Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
+                            if self.offline and src.startswith(("http://", "https://")):
+                                raise ValueError("offline mode cannot download an image URL")
+                            if src.startswith(("http://", "https://")):
+                                src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
+                            if self.vision is not None:
+                                with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
+                                    if retained is not None and isinstance(self.vision, Vision):
+                                        # Begin retention in FIFO order without holding the encoder lock between phases.
+                                        retained.enter_context(self.vision.retain_cache())
+                                        retained = None
+                                    self._vision_up()         # an elastic encoder is not running until a picture needs it
+                                    self.vision.encode(src)
+                            else:
+                                # In-process vision: validate readability without invoking a sidecar encoder.
+                                Vision.normalize(src if isinstance(src, bytes) else Vision.load(src))
                     except (ValueError, OSError, RuntimeError) as e:    # RuntimeError: the encoder did not start
                         why = str(e)
                 if why is not None:
@@ -6163,7 +6244,11 @@ class Service:
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel, retained)
-        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
+        nc_picture_data = None
+        if self.nemochonk:
+            self.embeddings.nemochonk = self._drop_hy4_images(getattr(self.embeddings, "nemochonk", None))
+            nc_picture_data = self._nc_picture_data(messages, cancel, fetched) if images_of(messages) else {}
+        ids = encoded_ids = self.encode_prompt(messages, tools, kwargs, picture_data=nc_picture_data)
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
@@ -6173,7 +6258,16 @@ class Service:
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
         gguf_images = False
-        if images and (self.hy4 or self.inkling or getattr(self, "ling32", False)):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 (strata-q4-lite): in-process engine reads pictures directly (INFO images=1)
+        if images and self.nemochonk:
+            if (getattr(self.engine, "info", None) or {}).get("images") not in (1, "1"):
+                raise ValueError(nemochonk_kind.NO_IMAGES_REPLY)
+            ordered = getattr(self.embeddings, "nc_sources", None) or images
+            data_by_source = getattr(self.embeddings, "nc_data", None) or nc_picture_data or {}
+            written = hy4_kind.write_images(
+                ordered, lambda source: data_by_source[source], lambda data: data, cancel)
+            self.embeddings.nemochonk = written
+            images = []
+        elif images and (self.hy4 or self.inkling or getattr(self, "ling32", False)):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 (strata-q4-lite): in-process engine reads pictures directly (INFO images=1)
             kind_mod = inkling_kind if self.inkling else ling32_kind if getattr(self, "ling32", False) else hy4_kind
             if (getattr(self.engine, "info", None) or {}).get("images") != 1:
                 raise ValueError(kind_mod.NO_IMAGES_REPLY)
@@ -6462,6 +6556,7 @@ class Service:
             Path(path).unlink(missing_ok=True)
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))
+        self.embeddings.nemochonk = self._drop_hy4_images(getattr(self.embeddings, "nemochonk", None))
 
     @staticmethod
     def _drop_hy4_images(paths):
@@ -6676,6 +6771,9 @@ class Service:
         inkling_images = getattr(self.embeddings, "inkling", None)         # Inkling-2-Mini: the picture files of this request
         if inkling_images:
             sampling = {**(sampling or {}), "strata_inkling_images": list(inkling_images)}
+        nc_images = getattr(self.embeddings, "nemochonk", None)            # NemoChonk: files read by the engine itself
+        if nc_images:
+            sampling = {**(sampling or {}), "strata_nemochonk_images": list(nc_images)}
         # Only a DONE line replaces engine.last, so a request that died, errored or was disconnected must not have
         # the PREVIOUS request's decode figures recorded as its own: each pass keeps its own DONE (a segment) if
         # one arrived.  A reasoning-budget continuation is another native generation, not another API request,

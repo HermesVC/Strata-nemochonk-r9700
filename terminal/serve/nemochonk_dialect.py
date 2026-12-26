@@ -51,10 +51,183 @@ def _text(content) -> str:
     return str(content)
 
 
+_IMAGE_PART_TYPES = {"image"}
+_TEXT_PART_TYPES = {None, "text", "input_text"}
+
+
+def _content_chunks(content) -> list[dict]:
+    if content is None:
+        return []
+    if isinstance(content, str):
+        return [{"kind": "text", "text": content}] if content else []
+    if not isinstance(content, list):
+        return []
+    out: list[dict] = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        kind = part.get("type")
+        if kind in _IMAGE_PART_TYPES:
+            out.append({"kind": "image", "source": part["source"]})
+        elif kind in _TEXT_PART_TYPES:
+            out.append({"kind": "text", "text": part.get("text") or ""})
+    return out
+
+
+def _aggregate_chunks(contents, msg_join: str = "\n\n", chunk_join: str = "") -> list[dict] | str:
+    """The V15 content coalescing rule, retaining image chunks and their order."""
+    all_content: list[dict] = []
+    current: list[str] = []
+
+    def flush() -> None:
+        if current:
+            all_content.append({"kind": "text", "text": "".join(current)})
+            current.clear()
+
+    for content in contents:
+        chunks = _content_chunks(content)
+        needs_message_separator = bool(current)
+        if not chunks:
+            continue
+        for chunk in chunks:
+            if chunk["kind"] == "text":
+                text = chunk["text"]
+                if not text:
+                    continue
+                if not current:
+                    join = ""
+                elif needs_message_separator:
+                    join = msg_join
+                else:
+                    join = chunk_join
+                current.append(join + text)
+                needs_message_separator = False
+            else:
+                flush()
+                all_content.append(chunk)
+    if not all_content:
+        return "".join(current)
+    flush()
+    return all_content
+
+
+def _maybe_put_image_first(chunks: list[dict]) -> list[dict]:
+    if len(chunks) >= 2 and chunks[-1]["kind"] == "image" and all(c["kind"] == "text" for c in chunks[:-1]):
+        return [chunks[-1], *chunks[:-1]]
+    return list(chunks)
+
+
+def _contains_image(messages: list[dict]) -> bool:
+    return any(c["kind"] == "image" for m in messages for c in _content_chunks(m.get("content")))
+
+
+def _image_block(data: bytes, image_config) -> str:
+    from io import BytesIO
+    from PIL import Image
+    from mistral_common.tokens.tokenizers.image import ImageConfig, ImageEncoder, SpecialImageIDs
+
+    if isinstance(image_config, dict):
+        image_config = ImageConfig(**image_config)
+    if image_config is None:
+        raise ValueError("the tokenizer has no image configuration")
+    try:
+        with Image.open(BytesIO(data)) as image:
+            image.load()
+            encoder = ImageEncoder(image_config, SpecialImageIDs(img=10, img_break=12, img_end=13))
+            cols, rows = encoder._image_to_num_tokens(image)
+    except Exception as error:
+        raise ValueError(f"the picture could not be read ({error})") from error
+    return ("[IMG]" * cols + "[IMG_BREAK]") * (rows - 1) + \
+           ("[IMG]" * cols + "[IMG_END]")
+
+
+def _prepare_image_messages(messages: list[dict], picture_data, image_sink, image_config) -> list[dict]:
+    """Replace normalized image chunks by their literal special-token blocks.
+
+    This runs after V15 tool-result ordering, so the sink has the exact order of the
+    picture blocks in the final prompt.
+    """
+    prepared: list[dict] = []
+    image_index = 0
+
+    def render(chunks: list[dict], tool_result: bool = False) -> str:
+        nonlocal image_index
+        chunks = _maybe_put_image_first(chunks)
+        out: list[str] = []
+        for chunk in chunks:
+            if chunk["kind"] == "text":
+                out.append(chunk["text"])
+                continue
+            current_index = image_index
+            image_index += 1
+            source = chunk["source"]
+            if isinstance(picture_data, dict):
+                data = picture_data.get(source)
+                if data is None and isinstance(source, bytes):
+                    data = source
+            elif isinstance(picture_data, (list, tuple)):
+                data = picture_data[current_index] if current_index < len(picture_data) else None
+            else:
+                data = None
+            if data is None:
+                if tool_result:
+                    out.append("[image omitted: picture data is missing]")
+                    continue
+                raise ValueError(f"picture data is missing for {source!r}")
+            try:
+                block = _image_block(bytes(data), image_config)
+            except ValueError as error:
+                if tool_result:
+                    out.append(f"[image omitted: {error}]")
+                    continue
+                raise
+            if image_sink is not None:
+                image_sink.append(source)
+            out.append(block)
+        return "".join(out)
+
+    i = 0
+    while i < len(messages):
+        message = messages[i]
+        role = message.get("role", "")
+        if role == "user":
+            end = i + 1
+            while end < len(messages) and messages[end].get("role") == "user":
+                end += 1
+            chunks = _aggregate_chunks([m.get("content") for m in messages[i:end]], "\n\n", "")
+            if isinstance(chunks, str):
+                chunks = [{"kind": "text", "text": chunks}] if chunks else []
+            copied = dict(message)
+            copied["content"] = render(chunks)
+            prepared.append(copied)
+            i = end
+            continue
+        if role == "tool":
+            chunks = _aggregate_chunks([message.get("content")], "\n\n", "")
+            if isinstance(chunks, str):
+                chunks = [{"kind": "text", "text": chunks}] if chunks else []
+            copied = dict(message)
+            copied["content"] = render(chunks, tool_result=True)
+            prepared.append(copied)
+        elif role == "assistant":
+            if any(c["kind"] == "image" for c in _content_chunks(message.get("content"))):
+                raise ValueError("pictures in assistant messages are not supported")
+            prepared.append(message)
+        else:
+            if any(c["kind"] == "image" for c in _content_chunks(message.get("content"))):
+                raise ValueError("pictures in system messages are not supported")
+            prepared.append(message)
+        i += 1
+    return prepared
+
+
 def render_v15_prompt(
     messages: list[dict],
     tools: list[dict] | None = None,
     reasoning_effort: str = "low",
+    picture_data=None,
+    image_sink: list | None = None,
+    image_config=None,
 ) -> str:
     """Render OpenAI-style messages using mistral_common's InstructTokenizerV15 layout (2026-12-20).
 
@@ -113,6 +286,10 @@ def render_v15_prompt(
             i = end
             continue
         i += 1
+
+    if _contains_image(messages):
+        render_messages = _prepare_image_messages(render_messages, picture_data, image_sink, image_config)
+        messages = render_messages
 
     # V15 (mistral_common's normalizer) merges a run of user messages into one [INST] (non-empty contents joined
     # with "\n\n") and a run of assistant messages into one turn ending in a single </s>: per message its

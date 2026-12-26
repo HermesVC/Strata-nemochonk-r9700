@@ -100,11 +100,22 @@ static inline bool nc_chat_canonical_tools(const JVal* tools, std::string& json,
     return true;
 }
 
+static inline bool nc_chat_has_image(const JVal& content) {
+    if (content.type == JVal::Arr) {
+        for (const auto& part : content.arr) if (nc_chat_has_image(part)) return true;
+    } else if (content.type == JVal::Obj) {
+        for (const auto& item : content.obj) {
+            if (item.first == "type" && item.second.type == JVal::Str &&
+                (item.second.s == "image" || item.second.s == "image_url" || item.second.s == "input_image")) return true;
+            if (nc_chat_has_image(item.second)) return true;
+        }
+    }
+    return false;
+}
+
 inline bool nc_build_chat_prompt(const JVal& req, const TekkenTokenizer& tok,
-                                 const std::string& default_effort, std::vector<int>& ids,
-                                 std::vector<std::string>* image_urls, std::string& err) {
+                                 const std::string& default_effort, std::vector<int>& ids, std::string& err) {
     ids.clear();
-    if (image_urls) image_urls->clear();
     err.clear();
     if (req.type != JVal::Obj) {
         err = "Invalid JSON body";
@@ -124,7 +135,11 @@ inline bool nc_build_chat_prompt(const JVal& req, const TekkenTokenizer& tok,
         if (const JVal* role = jm.get("role")) message.role = role->as_str("user");
         else message.role = "user";
         if (const JVal* content = jm.get("content")) {
-            message.content = http_detail::extract_message_text(*content, image_urls);
+            if (nc_chat_has_image(*content)) {
+                err = "pictures are not supported by the bare HTTP server; use strata-nemochonk --serve";
+                return false;
+            }
+            message.content = http_detail::extract_message_text(*content);
         }
         if (const JVal* reasoning = jm.get("reasoning_content")) {
             message.reasoning_content = reasoning->as_str();

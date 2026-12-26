@@ -1,6 +1,7 @@
 // engine/src/nemochonk/nc_main.cpp - `strata-nemochonk` native Strata CLI, benchmark runner, and --serve protocol.
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
+#include "nc_vision_gpu.hpp"
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
 #include "nc_sampling.hpp"
@@ -18,6 +19,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <mutex>
 #include <numeric>
@@ -91,6 +93,144 @@ bool parse_csv_ints_strict(const std::string& s, std::vector<int>& out) {
 }
 
 // Shared with MTP speculative sampling (nc_sampling.hpp), so both draw from exactly the same distribution.
+std::string nc_decode_image_path(const std::string& text) {
+    std::string out = text;
+    auto replace_all = [&](const std::string& from, const std::string& to) {
+        size_t at = 0;
+        while ((at = out.find(from, at)) != std::string::npos) {
+            out.replace(at, from.size(), to);
+            at += to.size();
+        }
+    };
+    replace_all("%20", " ");
+    replace_all("%25", "%");
+    return out;
+}
+
+struct NcServePictureInput {
+    std::vector<NcPromptImage> images;
+    std::vector<std::vector<uint8_t>> files;
+    std::vector<int> cache_ids;
+    std::vector<const uint16_t*> row_ptrs;
+    std::vector<std::shared_ptr<const std::vector<uint16_t>>> rows;
+    bool stopped = false;
+};
+
+bool nc_serve_read_picture(const std::string& path, std::vector<uint8_t>& data, std::string& err) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        err = "cannot read " + path;
+        return false;
+    }
+    data.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    if (f.bad()) {
+        err = "cannot read " + path;
+        return false;
+    }
+    return true;
+}
+
+bool nc_serve_picture_metadata(const std::vector<int>& ids, const std::vector<std::string>& paths,
+                               NcServePictureInput& input, std::string& err) {
+    input = NcServePictureInput{};
+    if (!nc_find_prompt_images(ids, input.images, err)) return false;
+    if (paths.size() != input.images.size()) {
+        const size_t number = std::min(paths.size(), input.images.size()) + 1;
+        err = "picture " + std::to_string(number) + ": image= keys and prompt picture blocks differ";
+        return false;
+    }
+    input.files.resize(input.images.size());
+    for (size_t i = 0; i < input.images.size(); ++i) {
+        if (!nc_serve_read_picture(paths[i], input.files[i], err)) {
+            err = "picture " + std::to_string(i + 1) + ": " + err;
+            return false;
+        }
+        input.images[i].hash = nc_image_hash(input.files[i].data(), input.files[i].size());
+    }
+    input.cache_ids = nc_cache_ids(ids, input.images);
+    err.clear();
+    return true;
+}
+
+bool nc_serve_picture_rows(NcEngine& eng, const std::vector<int>& ids, NcServePictureInput& input, int reused,
+                           const std::function<bool()>& is_stopped, std::string& err) {
+    input.row_ptrs.assign(ids.size(), nullptr);
+    input.rows.clear();
+    for (size_t i = 0; i < input.images.size(); ++i) {
+        const auto& image = input.images[i];
+        bool needed = false;
+        for (size_t pos = static_cast<size_t>(image.first); pos < ids.size() && ids[pos] != TekkenTokenizer::ID_IMG_END; ++pos) {
+            if (ids[pos] == TekkenTokenizer::ID_IMG && static_cast<int>(pos) >= reused) {
+                needed = true;
+                break;
+            }
+        }
+        if (!needed) continue;
+        if (is_stopped()) {
+            input.stopped = true;
+            return true;
+        }
+        std::shared_ptr<const std::vector<uint16_t>> rows;
+        if (!eng.image_rows(input.files[i], image.hash, image.grid, rows, err)) {
+            err = "picture " + std::to_string(i + 1) + ": " + err;
+            return false;
+        }
+        input.rows.push_back(rows);
+        size_t token = 0;
+        for (size_t pos = static_cast<size_t>(image.first); pos < ids.size() && ids[pos] != TekkenTokenizer::ID_IMG_END; ++pos) {
+            if (ids[pos] != TekkenTokenizer::ID_IMG) continue;
+            if (static_cast<int>(pos) >= reused) {
+                input.row_ptrs[pos] = rows->data() + token * eng.config().dim;
+            }
+            ++token;
+        }
+    }
+    err.clear();
+    return true;
+}
+
+int run_encode_image(const NcEngineOpts& opts, const std::string& image_path, const std::string& output_path,
+                     std::string& err) {
+    if (opts.vision_dir.empty()) {
+        err = "--encode-image requires --vision-dir DIR";
+        return 2;
+    }
+    std::vector<uint8_t> file;
+    if (!nc_serve_read_picture(image_path, file, err)) return 1;
+    NcVisionConfig vision_cfg;
+    if (!nc_read_vision_config(opts.vision_dir, vision_cfg, err)) return 1;
+    NcVisionEncoder encoder;
+    if (!encoder.open(opts.vision_dir, err)) return 1;
+    std::vector<uint8_t> rgb;
+    int w = 0, h = 0;
+    if (!nc_decode_image(file.data(), file.size(), rgb, w, h, err)) return 1;
+    const NcGrid grid = nc_image_grid(w, h, vision_cfg);
+    std::string chw_err;
+    const auto chw = nc_image_to_chw(rgb, w, h, grid, vision_cfg, &chw_err);
+    if (chw.empty()) {
+        err = chw_err.empty() ? "picture preprocessing failed" : chw_err;
+        return 1;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    auto ops = nc_make_gpu_vision_ops(opts.gpu_ids.empty() ? 0 : opts.gpu_ids[0], err);
+    if (!ops) return 1;
+    std::vector<uint16_t> rows;
+    if (!encoder.encode(chw, grid, *ops, rows, err)) return 1;
+    std::ofstream out(output_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        err = "cannot write " + output_path;
+        return 1;
+    }
+    out.write(reinterpret_cast<const char*>(rows.data()), static_cast<std::streamsize>(rows.size() * sizeof(uint16_t)));
+    if (!out) {
+        err = "cannot write " + output_path;
+        return 1;
+    }
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    std::printf("GRID %d %d %d\nSECONDS %.3f\n", grid.rows, grid.cols, vision_cfg.out_dim, seconds);
+    return 0;
+}
+
 int sample_logits(const std::vector<float>& logits, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
     return nc_sample_logits(logits.data(), (int)logits.size(), NcSamplingParams{temp, top_p, min_p, top_k}, rng);
 }
@@ -178,8 +318,10 @@ void print_usage() {
         "  --mtp-draft-vocab N    MTP drafts choose among the first N token ids only (their LM head reads N rows of\n"
         "                         output.weight; the verify pass keeps the whole vocabulary, so the output does not\n"
         "                         change, only acceptance can drop). 0 = whole vocabulary (default), else 1024..vocab\n"
-        "  --mmproj PATH          Pixtral GGUF vision projector (mmproj-q8_0.gguf)\n"
-        "  --image PATH           Image file to attach to --chat (requires --mmproj)\n"
+        "  --vision-dir DIR       Official Safetensors directory with the vision encoder weights\n"
+        "  --image PATH           Image file to attach to --chat (requires --vision-dir)\n"
+        "  --encode-image PATH    Encode one picture without loading the language model\n"
+        "  --encode-out FILE      Raw BF16 output for --encode-image\n"
         "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
         "  --lookup-max-t N       Max suffix lookup draft tokens 1..5 (default: 5)\n"
         "  --dump-taps DIR        Dump FP32 layer taps & top-32 logits for parity verification\n"
@@ -323,9 +465,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     };
     const auto& cfg = eng.config();
     const auto& pl  = eng.placement();
-    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d\n",
+    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d images=%d\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, opts.max_chunk,
-                pl.total_vram_experts, pl.total_moe_experts, (int)pl.mtp_loaded);
+                pl.total_vram_experts, pl.total_moe_experts, (int)pl.mtp_loaded, (int)eng.has_vision());
     std::printf("READY %d stop\n", opts.max_ctx);
     std::fflush(stdout);
 
@@ -431,6 +573,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             bool prefill_only = false;
             std::string tok_csv;
             std::string tok;
+            std::vector<std::string> image_paths;
             while (iss >> tok) {
                 const size_t eq = tok.find('=');
                 if (eq != std::string::npos) {
@@ -454,6 +597,8 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                     } else if (k == "prefill") {
                         int iv = 0;
                         if (parse_i32_safe(v, iv) && iv != 0) prefill_only = true;
+                    } else if (k == "image") {
+                        image_paths.push_back(nc_decode_image_path(v));
                     }
                     // Ignore unknown key=val gracefully
                 } else {
@@ -484,7 +629,15 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             }
 
             std::string err;
-            const int reused = eng.reuse_prefix(ids.data(), (int)ids.size(), err);
+            NcServePictureInput pictures;
+            if (!nc_serve_picture_metadata(ids, image_paths, pictures, err)) {
+                std::printf("ERR %s\n", err.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            const int reused = pictures.images.empty()
+                ? eng.reuse_prefix(ids.data(), (int)ids.size(), err)
+                : eng.reuse_prefix(ids.data(), pictures.cache_ids.data(), (int)ids.size(), err);
             if (reused < 0) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
@@ -493,6 +646,23 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
             std::printf("RESUME %d\n", reused);
             std::fflush(stdout);
+            if (!pictures.images.empty()) {
+                if (!nc_serve_picture_rows(eng, ids, pictures, reused, is_stopped, err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (pictures.stopped) {
+                    NcServeDone d;
+                    d.prompt_tokens = ids.size();
+                    d.finish = "stopped";
+                    d.reused = reused;
+                    d.prompt_read = 0;
+                    std::printf("%s\n", nc_serve_done_line(d).c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
 
             std::mt19937_64 rng(seed);
             std::vector<float> logits;
@@ -514,8 +684,13 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 const bool is_last = (off + chunk == delta);
                 const bool want_logits = is_last && (max_new > 0) && (temp > 0.0f);
                 int* greedy_ptr = (is_last && max_new > 0) ? &next_id : nullptr;
-                if (!eng.forward_tokens(ids.data() + reused + off, chunk, want_logits,
-                                        want_logits ? &logits : nullptr, greedy_ptr, err)) {
+                const bool forward_ok = pictures.images.empty()
+                    ? eng.forward_tokens(ids.data() + reused + off, chunk, want_logits,
+                                         want_logits ? &logits : nullptr, greedy_ptr, err)
+                    : eng.forward_tokens(ids.data() + reused + off, pictures.cache_ids.data() + reused + off,
+                                         pictures.row_ptrs.data() + reused + off, chunk, want_logits,
+                                         want_logits ? &logits : nullptr, greedy_ptr, err);
+                if (!forward_ok) {
                     std::printf("ERR %s\n", err.c_str());
                     std::fflush(stdout);
                     prefill_err = true;
@@ -533,7 +708,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 std::fflush(stdout);
                 prefill_err = true;
             }
-            if (prefill_err) continue;
+            if (prefill_err) {
+                if (!pictures.images.empty()) eng.reset_state();
+                continue;
+            }
 
             const double pp_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t0).count();
@@ -680,6 +858,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 int main(int argc, char** argv) {
     NcEngineOpts opts;
     std::string chat_msg, system_msg, prompt_txt, ids_csv, image_path;
+    std::string encode_image_path, encode_out_path;
     std::string ids_file, ids_out;  // --ids-file: little-endian int32 token ids; --ids-out: the generated ids as CSV
     std::string reasoning_effort = "low";
     std::string pp_csv = "512,2048";
@@ -827,7 +1006,14 @@ int main(int argc, char** argv) {
             else { std::fprintf(stderr, "Unknown --mtp-policy '%s' (expected cost or threshold)\n", v.c_str()); return 2; }
         }
         else if (a == "--mtp-sample") opts.mtp_sample = (std::atoi(nx().c_str()) != 0);
-        else if (a == "--mmproj") opts.mmproj_path = nx();
+        else if (a == "--vision-dir") opts.vision_dir = nx();
+        else if (a == "--encode-image") encode_image_path = nx();
+        else if (a == "--encode-out") encode_out_path = nx();
+        else if (a == "--mmproj") {
+            (void)nx();
+            std::fprintf(stderr, "ERROR: --mmproj is removed; use --vision-dir DIR\n");
+            return 2;
+        }
         else if (a == "--image") image_path = nx();
         else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());
@@ -836,6 +1022,17 @@ int main(int argc, char** argv) {
         else if (a == "--tg") bench_tg = std::atoi(nx().c_str());
         else if (a == "--repeats") bench_repeats = std::atoi(nx().c_str());
         else { std::fprintf(stderr, "Unknown argument: %s\n", a.c_str()); print_usage(); return 2; }
+    }
+
+    if (!encode_image_path.empty() || !encode_out_path.empty()) {
+        if (encode_image_path.empty() || encode_out_path.empty()) {
+            std::fprintf(stderr, "ERROR: --encode-image and --encode-out must be used together\n");
+            return 2;
+        }
+        std::string encode_err;
+        const int encode_rc = run_encode_image(opts, encode_image_path, encode_out_path, encode_err);
+        if (encode_rc != 0) std::fprintf(stderr, "ERROR: %s\n", encode_err.c_str());
+        return encode_rc;
     }
 
     if (opts.model_dir.empty()) {
@@ -1111,37 +1308,57 @@ int main(int argc, char** argv) {
 
     auto t_pp0 = std::chrono::steady_clock::now();
     if (!image_path.empty()) {
-        if (!eng.has_mmproj()) {
-            std::fprintf(stderr, "ERROR: --image requires --mmproj PATH\n");
+        if (!eng.has_vision()) {
+            std::fprintf(stderr, "ERROR: --image requires --vision-dir DIR\n");
             return 2;
         }
-        std::vector<uint16_t> img_bf16;
-        int img_toks = 0;
-        if (!eng.encode_image_file(image_path, img_bf16, img_toks, err)) {
-            std::fprintf(stderr, "ERROR encoding image: %s\n", err.c_str());
+        std::vector<uint8_t> file;
+        if (!nc_serve_read_picture(image_path, file, err)) {
+            std::fprintf(stderr, "ERROR picture 1: %s\n", err.c_str());
             return 1;
         }
-        // Inject image embeddings right after [INST] (or BOS if --prompt)
+        std::vector<uint8_t> rgb;
+        int w = 0, h = 0;
+        if (!nc_decode_image(file.data(), file.size(), rgb, w, h, err)) {
+            std::fprintf(stderr, "ERROR picture 1: %s\n", err.c_str());
+            return 1;
+        }
+        NcVisionConfig vision_cfg;
+        if (!nc_read_vision_config(opts.vision_dir, vision_cfg, err)) {
+            std::fprintf(stderr, "ERROR picture 1: %s\n", err.c_str());
+            return 1;
+        }
+        const NcGrid grid = nc_image_grid(w, h, vision_cfg);
         int split_idx = 1;
         for (size_t i = 0; i < prompt_ids.size(); ++i) {
-            if (prompt_ids[i] == TekkenTokenizer::ID_INST) { split_idx = (int)i + 1; break; }
+            if (prompt_ids[i] == TekkenTokenizer::ID_INST) { split_idx = static_cast<int>(i) + 1; break; }
         }
-        if (!eng.forward_tokens(prompt_ids.data(), split_idx, false, nullptr, nullptr, err)) {
-            std::fprintf(stderr, "ERROR in prefill prefix: %s\n", err.c_str());
+        std::vector<int> block;
+        for (int r = 0; r < grid.rows; ++r) {
+            for (int c = 0; c < grid.cols; ++c) block.push_back(TekkenTokenizer::ID_IMG);
+            block.push_back(r + 1 == grid.rows ? TekkenTokenizer::ID_IMG_END : TekkenTokenizer::ID_IMG_BREAK);
+        }
+        prompt_ids.insert(prompt_ids.begin() + split_idx, block.begin(), block.end());
+
+        NcServePictureInput pictures;
+        pictures.images.push_back({split_idx, grid, nc_image_hash(file.data(), file.size())});
+        pictures.files.push_back(file);
+        pictures.cache_ids = nc_cache_ids(prompt_ids, pictures.images);
+        eng.reset_state();
+        const int reused = eng.reuse_prefix(prompt_ids.data(), pictures.cache_ids.data(),
+                                            static_cast<int>(prompt_ids.size()), err);
+        if (reused < 0) {
+            std::fprintf(stderr, "ERROR in prefix reuse: %s\n", err.c_str());
             return 1;
         }
-        if (!eng.forward_embeddings_bf16(img_bf16.data(), img_toks, false, nullptr, nullptr, err)) {
-            std::fprintf(stderr, "ERROR in image prefill: %s\n", err.c_str());
+        if (!nc_serve_picture_rows(eng, prompt_ids, pictures, reused, [] { return false; }, err)) {
+            std::fprintf(stderr, "ERROR picture 1: %s\n", err.c_str());
             return 1;
         }
-        const int img_end_id = 13; // [IMG_END]
-        if (!eng.forward_tokens(&img_end_id, 1, false, nullptr, nullptr, err)) {
-            std::fprintf(stderr, "ERROR in image_end prefill: %s\n", err.c_str());
-            return 1;
-        }
-        if (!eng.forward_tokens(prompt_ids.data() + split_idx, (int)prompt_ids.size() - split_idx,
+        if (!eng.forward_tokens(prompt_ids.data() + reused, pictures.cache_ids.data() + reused,
+                                pictures.row_ptrs.data() + reused, static_cast<int>(prompt_ids.size()) - reused,
                                 need_logits, need_logits ? &logits : nullptr, &next_id, err)) {
-            std::fprintf(stderr, "ERROR in prefill suffix: %s\n", err.c_str());
+            std::fprintf(stderr, "ERROR in image prefill: %s\n", err.c_str());
             return 1;
         }
     } else if (!eng.forward_tokens(prompt_ids.data(), (int)prompt_ids.size(), need_logits,

@@ -14,6 +14,7 @@ from serve import nemochonk_kind
 class TekkenTokenizer:
     def __init__(self, path):
         self._tekken = Tekkenizer.from_file(path)
+        self.image_config = self._tekken.image
         special = []
         for i in range(self._tekken.num_special_tokens):
             token = self._tekken.id_to_piece(i)

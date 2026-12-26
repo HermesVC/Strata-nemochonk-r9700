@@ -103,6 +103,9 @@ def refuse(engine, req: dict) -> None:
             raise ValueError(REFUSED[key])
 
 
+NO_IMAGES_REPLY = ("this NemoChonk engine does not read images; start it with --vision-dir and an engine that reports images=1")
+
+
 def end_ids(tokenizer) -> set[int]:
     ids: set[int] = set()
     for text in END_TEXTS:

@@ -5,7 +5,8 @@
 #include "nc_engine.hpp"
 #include "nc_elastic.hpp"
 #include "nc_kernels.cuh"
-#include "nc_mmproj.hpp"
+#include "nc_vision_gpu.hpp"
+#include "nc_vision_host_ops.hpp"
 #include "nc_tekken.hpp"
 #include "nc_tile_quant.hpp"
 
@@ -3034,35 +3035,169 @@ static bool test_elastic_slots() {
     return bad == 0;
 }
 
-static bool test_mmproj_gguf() {
-    NcMmprojEncoder enc;
-    std::vector<uint16_t> out;
-    int toks = 0;
+static bool test_vision_ops() {
     std::string err;
-    if (enc.encode_rgb(nullptr, 0, 0, out, toks, err)) {
-        std::printf("[FAIL] mmproj encode_rgb should fail when unloaded\n");
+    auto gpu = nc_make_gpu_vision_ops(0, err);
+    if (!gpu) {
+        std::printf("[FAIL] vision GPU operations: %s\n", err.c_str());
         return false;
     }
-    const char* mp = std::getenv("STRATA_TEST_MMPROJ");
-    FILE* fp = (mp && mp[0]) ? std::fopen(mp, "rb") : nullptr;
-    if (!fp) {
-        std::printf("[PASS/CHECK] mmproj GGUF guard OK (STRATA_TEST_MMPROJ unset, skipped live encode)\n");
+    NcVisionHostOps host;
+    std::mt19937 rng(7123);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    bool ok = true;
+    auto random = [&](size_t n) {
+        std::vector<float> v(n);
+        for (float& x : v) x = dist(rng);
+        return v;
+    };
+    auto compare = [&](const std::string& name, const std::vector<float>& a, const std::vector<float>& b) {
+        if (a.size() != b.size()) return false;
+        double d = 0.0, n = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            d += static_cast<double>(a[i] - b[i]) * (a[i] - b[i]);
+            n += static_cast<double>(b[i]) * b[i];
+        }
+        const double error = n > 0.0 ? std::sqrt(d / n) : std::sqrt(d);
+        if (!(error <= 1e-5)) {
+            std::printf("[FAIL] vision %s relative error %.3g\n", name.c_str(), error);
+            return false;
+        }
         return true;
+    };
+    auto download = [&](float* p, size_t n) {
+        std::vector<float> out(n);
+        if (!gpu->download(out.data(), p, n, err)) ok = false;
+        return out;
+    };
+
+    const size_t n = 37;
+    auto src = random(n);
+    float* d = gpu->alloc(n, err);
+    if (!d || !gpu->upload(d, src.data(), n, err)) return false;
+    ok = compare("upload", download(d, n), src) && ok;
+
+    const int heads = 2, hd = 8, half = hd / 2;
+    for (const int rows : {1, 5, 300}) {
+        const int dim = 17;
+        auto x = random(rows * dim), w = random(dim);
+        std::vector<float> expected(rows * dim);
+        float* dx = gpu->alloc(rows * dim, err), *dw = gpu->alloc(dim, err), *dn = gpu->alloc(rows * dim, err);
+        std::vector<uint16_t> wb(dim);
+        for (size_t i = 0; i < wb.size(); ++i) {
+            wb[i] = f32_to_bf16(w[i]);
+            w[i] = bf16_to_f32(wb[i]);
+        }
+        if (!dx || !dw || !dn || !gpu->upload(dx, x.data(), x.size(), err) ||
+            !gpu->weight(dw, wb.data(), wb.size(), err) ||
+            !host.rmsnorm(expected.data(), x.data(), w.data(), rows, dim, err) ||
+            !gpu->rmsnorm(dn, dx, dw, rows, dim, err)) return false;
+        ok = compare("rmsnorm rows=" + std::to_string(rows), download(dn, expected.size()), expected) && ok;
+
+        const int in = 17, out = 11;
+        auto lin_x = random(rows * in), lin_w = random(out * in);
+        std::vector<float> lin_dst(rows * out), lin_expected(rows * out);
+        for (float& value : lin_dst) value = dist(rng);
+        lin_expected = lin_dst;
+        float* dlx = gpu->alloc(lin_x.size(), err), *dlw = gpu->alloc(lin_w.size(), err), *dld = gpu->alloc(lin_dst.size(), err);
+        std::vector<uint16_t> lw(lin_w.size());
+        for (size_t i = 0; i < lw.size(); ++i) {
+            lw[i] = f32_to_bf16(lin_w[i]);
+            lin_w[i] = bf16_to_f32(lw[i]);
+        }
+        if (!dlx || !dlw || !dld || !gpu->upload(dlx, lin_x.data(), lin_x.size(), err) ||
+            !gpu->weight(dlw, lw.data(), lw.size(), err) || !gpu->upload(dld, lin_dst.data(), lin_dst.size(), err) ||
+            !host.linear(lin_expected.data(), lin_x.data(), lin_w.data(), rows, in, out, true, err) ||
+            !gpu->linear(dld, dlx, dlw, rows, in, out, true, err)) return false;
+        ok = compare("linear rows=" + std::to_string(rows), download(dld, lin_expected.size()), lin_expected) && ok;
+
+        auto rx = random(rows * heads * hd), rc = random(rows * half), rs = random(rows * half);
+        auto rexpected = rx;
+        float* drx = gpu->alloc(rx.size(), err), *drc = gpu->alloc(rc.size(), err), *drs = gpu->alloc(rs.size(), err);
+        if (!drx || !drc || !drs || !gpu->upload(drx, rx.data(), rx.size(), err) ||
+            !gpu->upload(drc, rc.data(), rc.size(), err) || !gpu->upload(drs, rs.data(), rs.size(), err) ||
+            !host.rotate(rexpected.data(), rc.data(), rs.data(), rows, heads, hd, err) ||
+            !gpu->rotate(drx, drc, drs, rows, heads, hd, err)) return false;
+        ok = compare("rotate rows=" + std::to_string(rows), download(drx, rexpected.size()), rexpected) && ok;
     }
-    std::fclose(fp);
-    if (!enc.load(mp, 0, err)) {
-        std::printf("[FAIL] mmproj load failed: %s\n", err.c_str());
-        return false;
+
+    const int N = 300;
+    auto q = random(N * heads * hd), k = random(N * heads * hd), v = random(N * heads * hd);
+    auto ao = random(N * heads * hd), aexpected = ao;
+    const int attention_block = 7;
+    std::vector<float> ascores(attention_block * N), aexpected_scores(attention_block * N);
+    float *dq = gpu->alloc(q.size(), err), *dk = gpu->alloc(k.size(), err), *dv = gpu->alloc(v.size(), err);
+    float *dao = gpu->alloc(ao.size(), err), *dscores = gpu->alloc(ascores.size(), err);
+    if (!dq || !dk || !dv || !dao || !dscores || !gpu->upload(dq, q.data(), q.size(), err) ||
+        !gpu->upload(dk, k.data(), k.size(), err) || !gpu->upload(dv, v.data(), v.size(), err) ||
+        !gpu->upload(dao, ao.data(), ao.size(), err)) return false;
+    auto run_attention = [&](int row0, int nr) {
+        return host.attention(aexpected.data(), q.data(), k.data(), v.data(), row0, nr, N, heads, hd,
+                              aexpected_scores.data(), err) &&
+               gpu->attention(dao, dq, dk, dv, row0, nr, N, heads, hd, dscores, err);
+    };
+    if (!run_attention(0, 1)) return false;
+    for (int row0 = 1; row0 < N; row0 += attention_block) {
+        if (!run_attention(row0, std::min(attention_block, N - row0))) return false;
     }
-    std::vector<uint8_t> rgb(56 * 56 * 3, 128);
-    if (!enc.encode_rgb(rgb.data(), 56, 56, out, toks, err)) {
-        std::printf("[FAIL] mmproj encode_rgb(56x56) failed: %s\n", err.c_str());
-        return false;
+    ok = compare("attention", download(dao, aexpected.size()), aexpected) && ok;
+
+    auto gate = random(n), up = random(n), gelu = random(n), silu_expected = gate, gelu_expected = gelu;
+    float* dgate = gpu->alloc(n, err), *dup = gpu->alloc(n, err), *dgelu = gpu->alloc(n, err);
+    if (!dgate || !dup || !dgelu || !gpu->upload(dgate, gate.data(), n, err) ||
+        !gpu->upload(dup, up.data(), n, err) || !gpu->upload(dgelu, gelu.data(), n, err) ||
+        !host.silu_mul(silu_expected.data(), up.data(), n, err) || !gpu->silu_mul(dgate, dup, n, err) ||
+        !host.gelu_tanh(gelu_expected.data(), n, err) || !gpu->gelu_tanh(dgelu, n, err)) return false;
+    ok = compare("silu", download(dgate, n), silu_expected) && ok;
+    ok = compare("gelu", download(dgelu, n), gelu_expected) && ok;
+
+    if (const char* golden = std::getenv("STRATA_TEST_VISION_GOLDEN"); golden && golden[0]) {
+        NcVisionConfig vision_cfg;
+        if (!nc_read_vision_config(golden, vision_cfg, err)) return false;
+        NcVisionEncoder enc;
+        if (!enc.open(golden, err)) {
+            std::printf("[FAIL] vision golden open: %s\n", err.c_str());
+            return false;
+        }
+        std::ifstream cases(std::string(golden) + "/cases.txt");
+        std::string name;
+        int rows_g, cols_g, dim_g;
+        while (cases >> name >> rows_g >> cols_g >> dim_g) {
+            std::ifstream image(std::string(golden) + "/" + name + ".png", std::ios::binary);
+            std::vector<uint8_t> file((std::istreambuf_iterator<char>(image)), std::istreambuf_iterator<char>());
+            std::vector<uint8_t> rgb;
+            int w = 0, h = 0;
+            if (!nc_decode_image(file.data(), file.size(), rgb, w, h, err)) {
+                std::printf("[FAIL] vision golden decode %s: %s\n", name.c_str(), err.c_str());
+                return false;
+            }
+            const NcGrid grid = nc_image_grid(w, h, vision_cfg);
+            if (grid.rows != rows_g || grid.cols != cols_g || vision_cfg.out_dim != dim_g) {
+                std::printf("[FAIL] vision golden grid %s\n", name.c_str());
+                return false;
+            }
+            std::string chw_err;
+            const auto chw = nc_image_to_chw(rgb, w, h, grid, vision_cfg, &chw_err);
+            if (chw.empty()) {
+                std::printf("[FAIL] vision golden preprocessing %s: %s\n", name.c_str(), chw_err.c_str());
+                return false;
+            }
+            auto golden_ops = nc_make_gpu_vision_ops(0, err);
+            std::vector<uint16_t> encoded;
+            std::vector<float> fp32;
+            if (!golden_ops || !enc.encode(chw, grid, *golden_ops, encoded, err, &fp32)) {
+                std::printf("[FAIL] vision golden encode %s: %s\n", name.c_str(), err.c_str());
+                return false;
+            }
+            std::ifstream expected_file(std::string(golden) + "/" + name + ".emb.f32", std::ios::binary);
+            std::vector<uint8_t> raw((std::istreambuf_iterator<char>(expected_file)), std::istreambuf_iterator<char>());
+            std::vector<float> expected(raw.size() / sizeof(float));
+            if (!raw.empty()) std::memcpy(expected.data(), raw.data(), raw.size());
+            ok = compare("golden encode " + name, fp32, expected) && ok;
+        }
     }
-    bool pass = (toks == 5 && (int)out.size() == 5 * 3072);
-    std::printf("[%s] mmproj GGUF Pixtral (56x56 -> %d vision tokens, dim=%d)\n",
-                pass ? "PASS/CHECK" : "FAIL", toks, enc.config().projection_dim);
-    return pass;
+    std::printf("[%s] vision GPU operations vs host\n", ok ? "PASS/CHECK" : "FAIL");
+    return ok;
 }
 
 static bool test_dsa_indexer_tc_parity() {
@@ -4278,7 +4413,7 @@ int main(int argc, char** argv) {
     NC_RUN(test_tile_kernels);
     NC_RUN(test_mxfp4_windows);
     NC_RUN(test_elastic_slots);
-    NC_RUN(test_mmproj_gguf);
+    NC_RUN(test_vision_ops);
     NC_RUN(test_dsa_indexer_tc_parity);
     NC_RUN(test_dsa_indexer_tiled_bitwise);
     NC_RUN(test_dsa_indexer_wmma_vs_fp64);

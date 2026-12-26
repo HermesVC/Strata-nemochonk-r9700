@@ -50,7 +50,7 @@ Additional platform and topology compatibility:
 | Latent Shortcut MoE | 512 experts, top-10, `latent=768`, `inter=4096`, `scale=3.16`, bias in `score` space | 512 experts, top-10, `latent=1536`, `inter=7168`, bias in `logit` space | 256-thread parallel `NORMALIZED_SIGMOID` top-10 router, exact `ClampedReLU2(16.0)`, 0B-smem `uint4` + `sm_120a` `mxf8f6f4` / WMMA TC MXFP4 and fused W1 `ReLU^2+Q8_1` 19-quant GGUF GPU kernels, async pinned-ring `copy_stream` LRU, affinity-aware 0%-idle persistent CPU overlap pool |
 | Dense Linear Precision | Native BF16 or quantized GGUF (19 quant formats) kept quantized in VRAM | Native BF16 or FP8-E4M3 block-32 UE8M0 | Unified `NcLinearWeight`: `M<=6` DP4A / `uint4` decode GEMV + Tensor Core prefill GEMM + opportunistic BF16 dense prefill cache |
 | Speculative Decoding | MTP depth 1..5 (`d=2` optimal, `--mtp-adaptive`) + `--lookup` N-gram suffix drafter | Depth 1..5 + `--lookup` | Embedded GGUF NextN MTP (`--mtp 1`), external Safetensors/GGUF MTP (`--mtp-dir` / `--mtp-gguf`), suffix lookup (`--lookup 3`), bit-exact greedy + exact speculative sampling for `--temp > 0` (`--mtp-sample 1`) |
-| Vision, KV & Sampling | Pixtral `mmproj` GGUF (`--mmproj` / `--image`), `--kv bf16\|q8_0\|q4_0`, GPU sampling | Pixtral `mmproj` GGUF, quantized DSA KV, GPU sampling | Zero-permanent-VRAM Pixtral vision encoder (`--mmproj` + CLI `--image` + HTTP `data:image/`), block-32 quantized DSA K/V cache (up to `3.55x` smaller), GPU Gumbel-Max / compact `min_p` sampling (`4 B` D2H vs `1 MiB/tok`) |
+| Vision, KV & Sampling | Official Safetensors vision weights (`--vision-dir` / `--image`), `--kv bf16\|q8_0\|q4_0`, GPU sampling | Official Safetensors vision weights, quantized DSA KV, GPU sampling | GPU FP32 vision encoder with temporary device memory, block-32 quantized DSA K/V cache (up to `3.55x` smaller), GPU Gumbel-Max / compact `min_p` sampling (`4 B` D2H vs `1 MiB/tok`) |
 | Tokenizer & Serving | Tekken v15 (262,144 vocab) | Tekken v15 (262,144 vocab) | Native `tekken.json` AND embedded GGUF metadata tokenizer; Strata `--serve` protocol (`terminal/serve/nemochonk_kind.py`) + OpenAI HTTP+SSE `--port` server with `tools`/`tool_calls` and Prefix Cache |
 
 ---
@@ -149,6 +149,10 @@ Switches for comparisons and bug hunts, all optional: `--prompt-super 1`; enviro
 
 ## Quick Usage
 
+### Vision pictures
+
+Pass the official weights directory with `--vision-dir DIR`. `--image PATH` attaches a picture to `--chat`; `--encode-image PATH --encode-out FILE` writes raw BF16 rows without loading the language model. Pictures are supported through Strata's `--serve` protocol. Pictures in assistant messages are refused, and the bare `--port` HTTP server rejects image parts rather than reading them.
+
 ### 1. Native GGUF (`Q4_K_M`, 55 GiB) with 2x RTX 3090 Peer-Direct, Elastic VMM, or Pipeline
 
 ```sh
@@ -168,7 +172,7 @@ Switches for comparisons and bug hunts, all optional: `--prompt-super 1`; enviro
 
 ### 2. Built-In OpenAI HTTP+SSE Server & Strata Web UI
 
-`strata-nemochonk --port` serves `/v1/chat/completions` (streaming SSE with `[THINK]...[/THINK]` -> `reasoning_content`, OpenAI `tools`/`tool_calls`, `data:image/` multimodal input with `--mmproj`, multi-turn Prefix Cache, UTF-8 boundary buffering, `usage`, and `timings`), `/v1/models`, `/props`, and `/health` with zero third-party dependencies:
+`strata-nemochonk --port` serves `/v1/chat/completions` (streaming SSE with `[THINK]...[/THINK]` -> `reasoning_content`, OpenAI `tools`/`tool_calls`, multi-turn Prefix Cache, UTF-8 boundary buffering, `usage`, and `timings`), `/v1/models`, `/props`, and `/health` with zero third-party dependencies. The bare HTTP server does not read pictures; image parts are refused with a message to use the Strata `--serve` launcher:
 
 ```sh
 ./build-nemochonk/strata-nemochonk \
@@ -184,7 +188,7 @@ In **Strata Web UI**, add an OpenAI-compatible connection pointing to `http://12
 
 ## Verification & Quality Gates
 
-- **Unit tests (`nc_unit_test`)**: **21/21 suites PASS** across MXFP4, GDP Householder-3, DSA 256K parallel radix top-2048 (`bad=0` over 65,536 scores), FP8-E4M3 block-32, Strata `S4_K`/`S3_K`/`S2_K` CUDA DP4A (`cos=1.0000000`), all 19 GGUF quant formats (`cos=0.999983-1.000000`), fused Q8_1 epilogues (`0` byte diff), MQA-16 Shared-KV (`cos=0.9999987`), Peer Direct Signal (`L=768` & `L=4096`, timeout/abort), Q8_1 subnormal guards, non-finite router top-k, Prefix KV invalidation, Elastic CUDA VMM borrow/return, 1:1 Peer balanced placement, GPU-side sampling, WMMA TC grouped MXFP4 (`cos=1.0000000`, `3.80x` on RTX 3090), and `mmproj` guard.
+- **Unit tests (`nc_unit_test`)**: **21/21 suites PASS** across MXFP4, GDP Householder-3, DSA 256K parallel radix top-2048 (`bad=0` over 65,536 scores), FP8-E4M3 block-32, Strata `S4_K`/`S3_K`/`S2_K` CUDA DP4A (`cos=1.0000000`), all 19 GGUF quant formats (`cos=0.999983-1.000000`), fused Q8_1 epilogues (`0` byte diff), MQA-16 Shared-KV (`cos=0.9999987`), Peer Direct Signal (`L=768` & `L=4096`, timeout/abort), Q8_1 subnormal guards, non-finite router top-k, Prefix KV invalidation, Elastic CUDA VMM borrow/return, 1:1 Peer balanced placement, GPU-side sampling, WMMA TC grouped MXFP4 (`cos=1.0000000`, `3.80x` on RTX 3090), and the host vision golden tests.
 - **TUI & serve unit tests**: `PYTHONPATH=terminal python3 -m unittest tests.test_setup_nemochonk -v` -> **22/22 PASS**.
 - **FP32 NumPy parity**: `block_00..04` real-weight taps verified at `cos = 0.9999943 - 0.9999951`.
 - **Bit-exact greedy parity (specific CUDA fixtures only)**: `diff -u` verified **0 diff** between `eprof=0` vs `eprof=1`, `1x GPU` vs `2x GPU Peer-Direct`, `BF16 Base` vs `BF16 MTP`, and `Q4_K_M Base` vs `Q4_K_M + --mtp-dir` (equal-slot, 3/3 prompts). These fixture results are not a guarantee of deterministic output across runs or hardware; see the Windows R9700 report for current run-to-run variation.

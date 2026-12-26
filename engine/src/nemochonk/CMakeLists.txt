@@ -108,6 +108,7 @@ set(_nc_core_srcs
   nc_kernels.cu
   nc_kquant_kernels.cu
   nc_tile_kernels.cu
+  nc_vision_gpu.cu
   nc_engine.cu
 )
 if(_nc_is_x86)
@@ -139,7 +140,7 @@ target_include_directories(nemochonk_core PUBLIC
 )
 if(NEMOCHONK_HIP)
   set(_nc_hip_compat "${_engine_root}/include/strata/hip_compat")
-  set_source_files_properties(nc_kernels.cu nc_kquant_kernels.cu nc_tile_kernels.cu nc_engine.cu nc_main.cpp nc_unit_test.cpp
+  set_source_files_properties(nc_kernels.cu nc_kquant_kernels.cu nc_tile_kernels.cu nc_vision_gpu.cu nc_engine.cu nc_main.cpp nc_unit_test.cpp
                               ${_engine_root}/src/core/device.cu PROPERTIES LANGUAGE HIP)
   target_include_directories(nemochonk_core BEFORE PUBLIC "${_nc_hip_compat}")
   # STRATA_HIP_ARCHS: the compiled targets, as cmake/hip_backend.cmake passes them (src/core/device.cu names them when a card's

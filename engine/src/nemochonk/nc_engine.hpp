@@ -4,6 +4,9 @@
 #include <cstdio>
 
 #include "nc_config.hpp"
+#include "nc_prefix_kv.hpp"
+#include "nc_prompt_images.hpp"
+#include "nc_vision_encoder.hpp"
 #include "nc_cpu_mxfp4.hpp"
 #include "nc_kernels.cuh"
 #include "nc_safetensors.hpp"
@@ -66,7 +69,7 @@ struct NcEngineOpts {
     bool elastic = false;               // --elastic: CUDA VMM dynamic KV <-> experts borrowing
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
-    std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
+    std::string vision_dir;             // --vision-dir DIR: official Safetensors vision weights
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
     int profile_every = 0;              // --profile N: decode profiler (nc_profile.hpp), trace every Nth unit / MTP step; 0 = off
@@ -128,144 +131,6 @@ struct NcPlacementSummary {
 };
 
 
-// Tracks exact token IDs physically resident in trunk DSA KV caches and MTP KV cache so
-// prefix checkpoints are provably invalidated whenever physical KV slots are overwritten.
-struct NcPrefixKvTracker {
-    std::vector<int> kv_tokens;
-    std::vector<int> mtp_kv_tokens;
-
-    void clear() {
-        kv_tokens.clear();
-        mtp_kv_tokens.clear();
-    }
-
-    template <typename CheckpointVec>
-    void on_trunk_write(int write_pos, const int* token_ids, int T, CheckpointVec& checkpoints) {
-        if (T <= 0 || write_pos < 0) return;
-        const size_t w0 = (size_t)write_pos;
-        const size_t w1 = w0 + (size_t)T;
-        const size_t old_sz = kv_tokens.size();
-
-        bool diverged = false;
-        if (w0 > old_sz) {
-            kv_tokens.resize(w0, -1);
-            diverged = true;
-        }
-        const size_t overlap_end = std::min(w1, kv_tokens.size());
-        for (size_t i = w0; i < overlap_end; ++i) {
-            const int new_tok = token_ids ? token_ids[i - w0] : -1;
-            if (new_tok < 0 || kv_tokens[i] != new_tok) {
-                diverged = true;
-                break;
-            }
-        }
-
-        checkpoints.erase(
-            std::remove_if(checkpoints.begin(), checkpoints.end(), [&](const auto& c) {
-                if (c.pos <= write_pos) return false;
-                if (diverged) return true;
-                const size_t chk_end = std::min(w1, (size_t)c.pos);
-                for (size_t i = w0; i < chk_end; ++i) {
-                    const int new_tok = token_ids ? token_ids[i - w0] : -1;
-                    if (new_tok < 0 || i >= c.tokens.size() || c.tokens[i] != new_tok) return true;
-                }
-                return false;
-            }),
-            checkpoints.end());
-
-        if (diverged || kv_tokens.size() < w1) {
-            kv_tokens.resize(w1, -1);
-        }
-        for (int j = 0; j < T; ++j) {
-            kv_tokens[w0 + (size_t)j] = token_ids ? token_ids[j] : -1;
-        }
-    }
-
-    template <typename CheckpointVec>
-    void on_mtp_write(int mtp_write_pos, const int* tok_ids, int T, bool is_speculative_draft,
-                      CheckpointVec& checkpoints) {
-        if (T <= 0 || mtp_write_pos < 0) return;
-        const size_t w0 = (size_t)mtp_write_pos;
-        const size_t w1 = w0 + (size_t)T;
-        const size_t old_sz = mtp_kv_tokens.size();
-
-        auto encode_tag = [&](int raw_tok) -> int {
-            if (raw_tok < 0) return -1;
-            return is_speculative_draft ? -(raw_tok + 2) : raw_tok;
-        };
-
-        bool diverged = false;
-        if (w0 > old_sz) {
-            mtp_kv_tokens.resize(w0, -1);
-            diverged = true;
-        }
-        const size_t overlap_end = std::min(w1, mtp_kv_tokens.size());
-        for (size_t i = w0; i < overlap_end; ++i) {
-            const int tag = encode_tag(tok_ids ? tok_ids[i - w0] : -1);
-            if (tag == -1 || mtp_kv_tokens[i] != tag) {
-                diverged = true;
-                break;
-            }
-        }
-
-        checkpoints.erase(
-            std::remove_if(checkpoints.begin(), checkpoints.end(), [&](const auto& c) {
-                if (c.mtp_pos <= mtp_write_pos) return false;
-                if (diverged) return true;
-                const size_t chk_end = std::min(w1, (size_t)c.mtp_pos);
-                for (size_t i = w0; i < chk_end; ++i) {
-                    const int tag = encode_tag(tok_ids ? tok_ids[i - w0] : -1);
-                    if (tag == -1 || i >= c.mtp_tokens.size() || c.mtp_tokens[i] != tag) return true;
-                }
-                return false;
-            }),
-            checkpoints.end());
-
-        if (diverged || mtp_kv_tokens.size() < w1) {
-            mtp_kv_tokens.resize(w1, -1);
-        }
-        for (int j = 0; j < T; ++j) {
-            mtp_kv_tokens[w0 + (size_t)j] = encode_tag(tok_ids ? tok_ids[j] : -1);
-        }
-    }
-
-    template <typename Checkpoint>
-    bool checkpoint_valid(const Checkpoint& cp, bool mtp_loaded) const {
-        if (cp.pos <= 0 || (int)cp.tokens.size() != cp.pos) return false;
-        if ((int)kv_tokens.size() < cp.pos) return false;
-        for (int i = 0; i < cp.pos; ++i) {
-            if (cp.tokens[(size_t)i] < 0 || kv_tokens[(size_t)i] != cp.tokens[(size_t)i]) return false;
-        }
-        if (mtp_loaded) {
-            if (cp.mtp_pos < 0 || (int)cp.mtp_tokens.size() != cp.mtp_pos) return false;
-            if ((int)mtp_kv_tokens.size() < cp.mtp_pos) return false;
-            if (!std::equal(cp.mtp_tokens.begin(), cp.mtp_tokens.end(), mtp_kv_tokens.begin())) return false;
-        }
-        return true;
-    }
-
-    template <typename CheckpointVec>
-    int find_best_checkpoint_idx(const int* token_ids, int max_match, bool mtp_loaded,
-                                 const CheckpointVec& checkpoints) const {
-        int best_idx = -1;
-        int best_pos = 0;
-        for (size_t idx = 0; idx < checkpoints.size(); ++idx) {
-            const auto& cp = checkpoints[idx];
-            if (cp.pos <= best_pos || cp.pos > max_match) continue;
-            if (!checkpoint_valid(cp, mtp_loaded)) continue;
-            bool match = true;
-            for (int i = 0; i < cp.pos; ++i) {
-                if (cp.tokens[(size_t)i] != token_ids[i]) { match = false; break; }
-            }
-            if (match) {
-                best_idx = (int)idx;
-                best_pos = cp.pos;
-            }
-        }
-        return best_idx;
-    }
-};
-
 class NcEngine {
 public:
     NcEngine();
@@ -287,11 +152,19 @@ public:
     // token to evaluate for logits). Restores GDP state from a checkpoint if needed, or resets to 0.
     // Returns the number of reused prefix tokens P in [0, max(0, prompt_len - 1)].
     int reuse_prefix(const int* token_ids, int prompt_len, std::string& err);
+    int reuse_prefix(const int* token_ids, const int* cache_ids, int prompt_len, std::string& err);
 
     // Process a batch of tokens (prefill chunk or single decode token).
     // Returns host pointer to FP32 logits for the LAST token in the batch (size vocab_size) if need_logits=true,
     // or runs fast GPU argmax and returns greedy token ID in out_greedy_id.
     bool forward_tokens(const int* token_ids, int T,
+                        bool need_full_logits,
+                        std::vector<float>* out_last_logits,
+                        int* out_greedy_id,
+                        std::string& err);
+    // cache_ids are used only for KV/prefix identity.  image_rows[t] is a BF16 row replacing position t,
+    // or null to use token_ids[t]'s ordinary embedding.
+    bool forward_tokens(const int* token_ids, const int* cache_ids, const uint16_t* const* image_rows, int T,
                         bool need_full_logits,
                         std::vector<float>* out_last_logits,
                         int* out_greedy_id,
@@ -302,19 +175,9 @@ public:
                             float temp, float top_p, float min_p, int top_k,
                             uint64_t rng_seed, int* out_id, std::string& err);
 
-    // Process a batch of pre-projected BF16 embeddings (T * config().dim uint16_t elements, e.g. from
-    // an external vision projector) without touching the token embedding table.
-    bool forward_embeddings_bf16(const uint16_t* emb_bf16, int T,
-                                 bool need_full_logits,
-                                 std::vector<float>* out_last_logits,
-                                 int* out_greedy_id,
-                                 std::string& err);
-
-    bool has_mmproj() const;
-    bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
-                           int& out_tokens, std::string& err) const;
-    bool encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,
-                          int& out_tokens, std::string& err) const;
+    bool has_vision() const;
+    bool image_rows(const std::vector<uint8_t>& file, uint64_t hash, NcGrid expected,
+                    std::shared_ptr<const std::vector<uint16_t>>& rows, std::string& err);
 
     // Optional MTP draft + target verification step (when load_mtp=true).
     // Given the last accepted token id and the trunk's final normalized hidden state (saved internally),
@@ -345,7 +208,8 @@ public:
 private:
     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
                        std::vector<int>& out_tokens, std::string& err);
-    bool forward_input_impl(const int* token_ids, const uint16_t* emb_bf16, int T,
+    bool forward_input_impl(const int* token_ids, const int* cache_ids,
+                            const uint16_t* const* image_rows, int T,
                             bool need_full_logits,
                             std::vector<float>* out_last_logits,
                             int* out_greedy_id,
@@ -359,6 +223,7 @@ private:
     NcStats stats_;
     int cur_pos_ = 0;
     std::vector<int> active_tokens_;
+    NcImageCache image_cache_;
 };
 
 

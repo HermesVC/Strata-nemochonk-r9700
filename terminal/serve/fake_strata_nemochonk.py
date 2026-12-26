@@ -6,8 +6,10 @@ uses a graphics device.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
+import time
 from pathlib import Path
 
 # When this file is executed directly, Python puts terminal/serve on sys.path,
@@ -39,8 +41,14 @@ def main() -> int:
     log_path = os.environ.get("FAKE_NC_LOG")
     if not log_path:
         raise SystemExit("FAKE_NC_LOG must name the GEN log file")
+    image_log_path = os.environ.get("FAKE_NC_IMAGE_LOG", log_path + ".images.log")
 
-    say(INFO)
+    images_on = os.environ.get("FAKE_NC_IMAGES", os.environ.get("FAKE_NC_VISION", "0")) == "1"
+    try:
+        image_delay = max(0.0, float(os.environ.get("FAKE_NC_DELAY", "0") or 0))
+    except ValueError:
+        image_delay = 0.0
+    say(INFO + (" images=1" if images_on else ""))
     say("READY 400000 stop")
 
     for raw in sys.stdin:
@@ -77,7 +85,25 @@ def main() -> int:
         with open(log_path, "a", encoding="utf-8") as log:
             log.write(line + "\n")
             log.flush()
-
+        image_error = False
+        for field in fields[2:-1]:
+            if not field.startswith("image="):
+                continue
+            encoded_path = field[len("image="):]
+            path = encoded_path.replace("%20", " ").replace("%25", "%")
+            try:
+                digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+            except OSError as error:
+                say(f"ERR picture: cannot read {path}: {error}")
+                image_error = True
+                break
+            with open(image_log_path, "a", encoding="utf-8") as log:
+                log.write(f"IMAGE {digest} {path}\n")
+                log.flush()
+        if image_error:
+            continue
+        if image_delay and any(field.startswith("image=") for field in fields[2:-1]):
+            time.sleep(image_delay)
         reply_text = TOOL_REPLY if 5 in prompt_ids else PLAIN_REPLY
         reply_ids = tokenizer.encode(reply_text, parse_special=True)[:max_new]
         say("RESUME 0")
