@@ -19,6 +19,7 @@ enum class ExpertFmt : uint8_t {
     S3_K  = 2, // Strata S3_K (102 B / 256w, fwht64)
     S2_K  = 3, // Strata S2_K (70  B / 256w, fwht64)
     KQUANT = 4, // Native GGUF K-quant / Q8_0 (see w1_qtype / w2_qtype)
+    TILED = 5,  // GGUF blocks laid out for the GPU's matrix cores (nc_tile_quant.hpp): never on the CPU
 };
 
 // 40-byte CPU activation Q8_1 block (32 signed int8 quants + float scale d + exact float sum s = d * sum(qs))
