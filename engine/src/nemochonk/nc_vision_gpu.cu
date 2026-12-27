@@ -126,8 +126,18 @@ void nc_v_destructor_check(cudaError_t e, const char* what) {
 
 class NcGpuVisionOps final : public NcVisionOps {
 public:
-    NcGpuVisionOps(int device, std::string& err) : device_(device) {
+    NcGpuVisionOps(int device, const NcVisionLease& lease, std::string& err) : device_(device), lease_(lease) {
         if (!nc_v_check(cudaSetDevice(device_), "vision cudaSetDevice", err)) return;
+        if (lease_.base) {
+            stream_ = lease_.stream;
+            handle_ = lease_.blas;
+            if (cublasSetStream(handle_, stream_) != CUBLAS_STATUS_SUCCESS) {
+                err = "vision cublasSetStream failed";
+                return;
+            }
+            ok_ = true;
+            return;
+        }
         if (!nc_v_check(cudaStreamCreate(&stream_), "vision cudaStreamCreate", err)) return;
         if (cublasCreate(&handle_) != CUBLAS_STATUS_SUCCESS) {
             err = "vision cublasCreate failed";
@@ -143,12 +153,12 @@ public:
     ~NcGpuVisionOps() override {
         nc_v_destructor_check(cudaSetDevice(device_), "vision destructor cudaSetDevice");
         if (stream_) nc_v_destructor_check(cudaStreamSynchronize(stream_), "vision destructor sync");
+        if (lease_.base) return;   // the owner's memory, stream and handle
         if (handle_) {
             const cublasStatus_t status = cublasDestroy(handle_);
             if (status != CUBLAS_STATUS_SUCCESS) std::fprintf(stderr, "[nc] vision destructor cublasDestroy failed\n");
         }
         if (stream_) nc_v_destructor_check(cudaStreamDestroy(stream_), "vision destructor stream destroy");
-        if (weight_raw_) nc_v_destructor_check(cudaFree(weight_raw_), "vision destructor weight free");
         for (float* p : allocations_) nc_v_destructor_check(cudaFree(p), "vision destructor free");
     }
 
@@ -158,6 +168,15 @@ public:
         if (floats == 0) {
             err = "invalid GPU vision allocation size";
             return nullptr;
+        }
+        if (lease_.base) {
+            if (floats > room()) {
+                err = "the borrowed card memory is too small for the picture";
+                return nullptr;
+            }
+            float* p = reinterpret_cast<float*>(lease_.base + lease_used_);
+            lease_used_ += (floats * sizeof(float) + kAlign - 1) / kAlign * kAlign;
+            return p;
         }
         try {
             allocations_.push_back(nullptr);
@@ -173,6 +192,12 @@ public:
         }
         allocations_.back() = p;
         return p;
+    }
+
+    size_t room() const override {
+        if (!lease_.base) return NcVisionOps::room();
+        const size_t used = lease_used_ + kBuffers * kAlign;   // what aligning the buffers can cost
+        return lease_.bytes > used ? (lease_.bytes - used) / sizeof(float) : 0;
     }
 
     bool upload(float* dst, const float* src, size_t n, std::string& err) override {
@@ -195,35 +220,17 @@ public:
                           "vision download", err);
     }
 
-    bool weight(float* dst, const uint16_t* bf16, size_t n, std::string& err) override {
-        if ((!dst && n) || (!bf16 && n)) {
+    bool weight(float* dst, float* staging, const uint16_t* bf16, size_t n, std::string& err) override {
+        if (n && (!dst || !staging || !bf16)) {
             err = "invalid GPU vision weight";
             return false;
         }
         if (n == 0) return true;
-        if (n > weight_raw_count_) {
-            if (weight_raw_) {
-                if (!nc_v_check(cudaFree(weight_raw_), "vision weight free", err)) return false;
-                weight_raw_ = nullptr;
-                weight_raw_count_ = 0;
-            }
-            uint16_t* next = nullptr;
-            if (!nc_v_check(cudaMalloc(reinterpret_cast<void**>(&next), n * sizeof(uint16_t)),
-                            "vision weight cudaMalloc", err)) return false;
-            weight_raw_ = next;
-            weight_raw_count_ = n;
-        }
-        uint16_t* raw = weight_raw_;
-        bool ok = nc_v_check(cudaMemcpy(raw, bf16, n * sizeof(uint16_t), cudaMemcpyHostToDevice),
-                             "vision weight upload", err);
-        if (ok) {
-            const int64_t blocks = static_cast<int64_t>(n) / 256 + (static_cast<int64_t>(n) % 256 != 0);
-            nc_v_weight_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream_>>>(
-                raw, dst, static_cast<int64_t>(n));
-            ok = nc_v_check(cudaGetLastError(), "vision weight launch", err) &&
-                 nc_v_check(cudaStreamSynchronize(stream_), "vision weight sync", err);
-        }
-        return ok;
+        uint16_t* raw = reinterpret_cast<uint16_t*>(staging);
+        if (!nc_v_check(cudaMemcpy(raw, bf16, n * sizeof(uint16_t), cudaMemcpyHostToDevice), "vision weight upload", err)) return false;
+        nc_v_weight_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream_>>>(raw, dst, static_cast<int64_t>(n));
+        return nc_v_check(cudaGetLastError(), "vision weight launch", err) &&
+               nc_v_check(cudaStreamSynchronize(stream_), "vision weight sync", err);
     }
 
     bool rmsnorm(float* dst, const float* src, const float* w, int rows, int dim, std::string& err) override {
@@ -338,16 +345,17 @@ private:
     cudaStream_t stream_ = nullptr;
     cublasHandle_t handle_ = nullptr;
     bool ok_ = false;
-    uint16_t* weight_raw_ = nullptr;
-    size_t weight_raw_count_ = 0;
+    static constexpr size_t kAlign = 256, kBuffers = 32;
+    NcVisionLease lease_;
+    size_t lease_used_ = 0;
     std::vector<float*> allocations_;
 };
 
 }  // namespace
 
-std::unique_ptr<NcVisionOps> nc_make_gpu_vision_ops(int device, std::string& err) {
+std::unique_ptr<NcVisionOps> nc_make_gpu_vision_ops(int device, std::string& err, const NcVisionLease& lease) {
     try {
-        auto ops = std::make_unique<NcGpuVisionOps>(device, err);
+        auto ops = std::make_unique<NcGpuVisionOps>(device, lease, err);
         if (!ops->ok()) return nullptr;
         err.clear();
         return ops;
@@ -355,6 +363,33 @@ std::unique_ptr<NcVisionOps> nc_make_gpu_vision_ops(int device, std::string& err
         err = "GPU vision operation allocation failed";
         return nullptr;
     }
+}
+
+bool nc_warm_vision_blas(const NcVisionLease& lease, std::string& err) {
+    // the products of a full-HD picture (6820 patches), all inside kNcVisionWarmBytes
+    constexpr int H = 2048, F = 6144, N = 6820, block = 2048, head = 128;
+    struct Product { decltype(CUBLAS_OP_T) a; int m, n, k, lda, ldb, ldc; };
+    const Product products[] = {
+        {CUBLAS_OP_T, H, N, H, H, H, H}, {CUBLAS_OP_T, F, 1024, H, H, H, F}, {CUBLAS_OP_T, H, 1024, F, F, F, H},   // query / key / value, feed-forward
+        {CUBLAS_OP_T, N, block, head, H, H, N}, {CUBLAS_OP_N, head, block, N, H, N, H},                           // attention scores, output
+    };
+    if (lease.bytes < kNcVisionWarmBytes || cublasSetStream(lease.blas, lease.stream) != CUBLAS_STATUS_SUCCESS) {
+        err = "vision warm-up: no memory or stream";
+        return false;
+    }
+    if (!nc_v_check(cudaMemset(lease.base, 0, kNcVisionWarmBytes), "vision warm-up", err)) return false;
+    const float one = 1.0f, zero = 0.0f;
+    float* a = reinterpret_cast<float*>(lease.base);
+    float* b = a + (64u << 20) / sizeof(float);
+    float* c = b + (64u << 20) / sizeof(float);
+    for (const Product& p : products) {
+        if (cublasGemmEx(lease.blas, p.a, CUBLAS_OP_N, p.m, p.n, p.k, &one, a, CUDA_R_32F, p.lda, b, CUDA_R_32F, p.ldb, &zero, c, CUDA_R_32F, p.ldc,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+            err = "vision warm-up GEMM failed";
+            return false;
+        }
+    }
+    return nc_v_check(cudaStreamSynchronize(lease.stream), "vision warm-up sync", err);
 }
 
 }  // namespace strata::nemochonk

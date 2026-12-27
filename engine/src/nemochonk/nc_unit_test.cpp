@@ -3082,6 +3082,7 @@ static bool test_vision_ops() {
         const int dim = 17;
         auto x = random(rows * dim), w = random(dim);
         std::vector<float> expected(rows * dim);
+        float* dws = gpu->alloc(dim, err);
         float* dx = gpu->alloc(rows * dim, err), *dw = gpu->alloc(dim, err), *dn = gpu->alloc(rows * dim, err);
         std::vector<uint16_t> wb(dim);
         for (size_t i = 0; i < wb.size(); ++i) {
@@ -3089,7 +3090,7 @@ static bool test_vision_ops() {
             w[i] = bf16_to_f32(wb[i]);
         }
         if (!dx || !dw || !dn || !gpu->upload(dx, x.data(), x.size(), err) ||
-            !gpu->weight(dw, wb.data(), wb.size(), err) ||
+            !gpu->weight(dw, dws, wb.data(), wb.size(), err) ||
             !host.rmsnorm(expected.data(), x.data(), w.data(), rows, dim, err) ||
             !gpu->rmsnorm(dn, dx, dw, rows, dim, err)) return false;
         ok = compare("rmsnorm rows=" + std::to_string(rows), download(dn, expected.size()), expected) && ok;
@@ -3099,6 +3100,7 @@ static bool test_vision_ops() {
         std::vector<float> lin_dst(rows * out), lin_expected(rows * out);
         for (float& value : lin_dst) value = dist(rng);
         lin_expected = lin_dst;
+        float* dlws = gpu->alloc(lin_w.size(), err);
         float* dlx = gpu->alloc(lin_x.size(), err), *dlw = gpu->alloc(lin_w.size(), err), *dld = gpu->alloc(lin_dst.size(), err);
         std::vector<uint16_t> lw(lin_w.size());
         for (size_t i = 0; i < lw.size(); ++i) {
@@ -3106,7 +3108,7 @@ static bool test_vision_ops() {
             lin_w[i] = bf16_to_f32(lw[i]);
         }
         if (!dlx || !dlw || !dld || !gpu->upload(dlx, lin_x.data(), lin_x.size(), err) ||
-            !gpu->weight(dlw, lw.data(), lw.size(), err) || !gpu->upload(dld, lin_dst.data(), lin_dst.size(), err) ||
+            !gpu->weight(dlw, dlws, lw.data(), lw.size(), err) || !gpu->upload(dld, lin_dst.data(), lin_dst.size(), err) ||
             !host.linear(lin_expected.data(), lin_x.data(), lin_w.data(), rows, in, out, true, err) ||
             !gpu->linear(dld, dlx, dlw, rows, in, out, true, err)) return false;
         ok = compare("linear rows=" + std::to_string(rows), download(dld, lin_expected.size()), lin_expected) && ok;

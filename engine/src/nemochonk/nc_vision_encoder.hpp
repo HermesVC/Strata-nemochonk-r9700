@@ -5,6 +5,7 @@
 #include "nc_safetensors.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -12,7 +13,6 @@
 #include <limits>
 #include <new>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -21,9 +21,12 @@ namespace strata::nemochonk {
 struct NcVisionOps {
     virtual ~NcVisionOps() = default;
     virtual float* alloc(size_t floats, std::string& err) = 0;
+    // floats that alloc can still hand out: a picture that needs more is encoded in smaller blocks
+    virtual size_t room() const { return std::numeric_limits<size_t>::max(); }
     virtual bool upload(float* dst, const float* src, size_t n, std::string& err) = 0;
     virtual bool download(float* dst, const float* src, size_t n, std::string& err) = 0;
-    virtual bool weight(float* dst, const uint16_t* bf16, size_t n, std::string& err) = 0;
+    // BF16 on the host -> FP32; staging: room for n BF16 values
+    virtual bool weight(float* dst, float* staging, const uint16_t* bf16, size_t n, std::string& err) = 0;
     virtual bool rmsnorm(float* dst, const float* src, const float* w, int rows, int dim, std::string& err) = 0;
     virtual bool linear(float* dst, const float* src, const float* w, int rows, int in, int out, bool add,
                         std::string& err) = 0;
@@ -38,7 +41,7 @@ struct NcVisionOps {
 namespace vision_detail {
 
 // Rows per pass.  Attention: every pass costs two BLAS calls per head whatever its size, full HD on an R9700 takes 2.5 s with 1024 rows, 1.9 s with 2048.
-inline constexpr int kAttentionBlock = 2048, kFfnBlock = 1024;
+inline constexpr int kAttentionBlock = 2048, kFfnBlock = 1024, kSmallestBlock = 64;
 
 using TensorSpec = std::pair<std::string, std::vector<int64_t>>;
 
@@ -95,11 +98,17 @@ inline size_t buffer_floats(const NcVisionConfig& c, int N, int attention_block,
     const size_t M = n / (m * m);
     const size_t ar = std::min(n, static_cast<size_t>(attention_block));
     const size_t fr = std::min(n, static_cast<size_t>(ffn_block));
-    const size_t patch_floats = 3 * p * p;
-    return (patch_floats > H ? n * patch_floats : 0) + 5 * n * H + ar * n + 2 * fr * F + n * hd +
-           largest_weight(c) + 3 * H * F + 2 * M * D;
+    const size_t patch_floats = 3 * p * p, W = largest_weight(c);
+    return (patch_floats > H ? n * patch_floats : 0) + 5 * n * H + n * hd + std::max(3 * H * F, W) + std::max({ar * n, 2 * fr * F, (W + 1) / 2}) +
+           (M * D > n * H ? 2 * M * D : 0);
 }
 }  // namespace vision_detail
+
+// Card memory (bytes) with which every picture can be encoded, the largest in attention passes of 1024 rows; the engine's staging area is at least this big.
+inline size_t nc_vision_lease_bytes(const NcVisionConfig& c) {
+    const int side = c.max_image / (c.patch * c.merge) * c.merge;
+    return (vision_detail::buffer_floats(c, side * side, 1024, 1024) + 4096) * sizeof(float);
+}
 
 inline size_t nc_vision_buffer_floats(const NcVisionConfig& c, int N) {
     return vision_detail::buffer_floats(c, N, vision_detail::kAttentionBlock, vision_detail::kFfnBlock);
@@ -116,8 +125,6 @@ public:
     bool open(const std::string& dir, std::string& err) {
         try {
         opened_ = false;
-        weights_loaded_ = false;
-        weights_.clear();
         st_.close();
         NcVisionConfig next;
         if (!nc_read_vision_config(dir, next, err)) return false;
@@ -157,8 +164,6 @@ public:
         return true;
         } catch (const std::bad_alloc&) {
             opened_ = false;
-            weights_loaded_ = false;
-            weights_.clear();
             st_.close();
             err = "vision encoder open allocation failed";
             return false;
@@ -214,11 +219,10 @@ public:
         }
         const int nh = static_cast<int>(nh64), nw = static_cast<int>(nw64);
         const int N = static_cast<int>(N64), M = static_cast<int>(M64);
-        if (!ensure_weights(err)) return false;
 
         float *patches = nullptr, *x = nullptr, *norm = nullptr, *q = nullptr, *k = nullptr, *v = nullptr;
         float *scores = nullptr, *gate = nullptr, *up = nullptr, *cos = nullptr, *sin = nullptr;
-        float *weight = nullptr, *ffn_w1 = nullptr, *ffn_w3 = nullptr, *ffn_w2 = nullptr;
+        float *weight = nullptr, *work = nullptr, *staging = nullptr, *ffn_w1 = nullptr, *ffn_w3 = nullptr, *ffn_w2 = nullptr;
         float *adapter_a = nullptr, *adapter_b = nullptr;
         auto alloc = [&](size_t n, float*& dst, const char* what) -> bool {
             dst = ops.alloc(n, err);
@@ -230,20 +234,37 @@ public:
         };
         const size_t n = static_cast<size_t>(N), h = static_cast<size_t>(H), f = static_cast<size_t>(F);
         const size_t d = static_cast<size_t>(D), pp = 3 * static_cast<size_t>(p) * static_cast<size_t>(p);
-        const size_t ar = std::min(n, static_cast<size_t>(attention_block_));
-        const size_t fr = std::min(n, static_cast<size_t>(ffn_block_));
+        int attention_block = attention_block_, ffn_block = ffn_block_;
+        while (vision_detail::buffer_floats(cfg_, N, attention_block, ffn_block) > ops.room()) {
+            int& larger = static_cast<size_t>(attention_block) * n >= 2 * static_cast<size_t>(ffn_block) * f ? attention_block : ffn_block;
+            if (larger <= vision_detail::kSmallestBlock) {
+                err = "the picture needs " + std::to_string(vision_detail::buffer_floats(cfg_, N, attention_block, ffn_block) * 4 >> 20) +
+                      " MiB of card memory, " + std::to_string(ops.room() * 4 >> 20) + " MiB are available";
+                return false;
+            }
+            larger /= 2;
+        }
+        const size_t ar = std::min(n, static_cast<size_t>(attention_block));
+        const size_t fr = std::min(n, static_cast<size_t>(ffn_block));
         const size_t half = static_cast<size_t>(hd / 2);
         if ((pp > h && !alloc(n * pp, patches, "patches")) || !alloc(n * h, x, "x") ||
             !alloc(n * h, norm, "norm") || !alloc(n * h, q, "q") ||
             !alloc(n * h, k, "k") || !alloc(n * h, v, "v") ||
-            !alloc(ar * n, scores, "attention scores") || !alloc(fr * f, gate, "ffn gate") ||
-            !alloc(fr * f, up, "ffn up") || !alloc(n * half, cos, "rotary cos") ||
-            !alloc(n * half, sin, "rotary sin") ||
-            !alloc(vision_detail::largest_weight(cfg_), weight, "weight") ||
-            !alloc(h * f, ffn_w1, "ffn w1") || !alloc(h * f, ffn_w3, "ffn w3") ||
-            !alloc(h * f, ffn_w2, "ffn w2") ||
-            !alloc(static_cast<size_t>(M) * d, adapter_a, "adapter input") ||
-            !alloc(static_cast<size_t>(M) * d, adapter_b, "adapter output")) return false;
+            !alloc(n * half, cos, "rotary cos") || !alloc(n * half, sin, "rotary sin") ||
+            !alloc(std::max(3 * h * f, vision_detail::largest_weight(cfg_)), weight, "weights") ||
+            !alloc(std::max({ar * n, 2 * fr * f, (vision_detail::largest_weight(cfg_) + 1) / 2}), work, "work area")) return false;
+        // Never needed together: the feed-forward's three weights and any other weight; attention scores, the feed-forward's
+        // activations and the BF16 values of a weight on its way.
+        ffn_w1 = weight;
+        ffn_w3 = weight + h * f;
+        ffn_w2 = weight + 2 * h * f;
+        scores = staging = gate = work;
+        up = work + fr * f;
+        // the adapter's two [M, D] buffers: k and v are free after the last layer
+        adapter_a = k;
+        adapter_b = v;
+        if (static_cast<size_t>(M) * d > n * h && (!alloc(static_cast<size_t>(M) * d, adapter_a, "adapter input") ||
+                                                   !alloc(static_cast<size_t>(M) * d, adapter_b, "adapter output"))) return false;
         if (pp <= h) patches = q;
 
         std::vector<float> patches_host(n * pp);
@@ -282,13 +303,20 @@ public:
         if (!ops.upload(cos, cos_host.data(), cos_host.size(), err) ||
             !ops.upload(sin, sin_host.data(), sin_host.size(), err)) return false;
 
+        // A weight is read from its file when it is needed: 3.3 GB that would only wait in RAM for the next picture.  Windows keeps the file in
+        // its cache as long as nobody else needs the memory, so later pictures do not read the disk.
+        std::vector<uint16_t> file_weight(vision_detail::largest_weight(cfg_));
         auto get_weight_to = [&](const std::string& name, size_t count, float* dst) -> bool {
-            auto it = weights_.find(name);
-            if (it == weights_.end() || it->second.size() != count) {
-                err = "vision weight is not loaded: " + name;
+            const TensorLoc* loc = st_.find(name);
+            if (!loc || count > file_weight.size()) {
+                err = "missing tensor: " + name;
                 return false;
             }
-            return ops.weight(dst, it->second.data(), count, err);
+            if (!st_.read_into(*loc, file_weight.data(), count * sizeof(uint16_t), err)) {
+                err = name + ": " + err;
+                return false;
+            }
+            return ops.weight(dst, staging, file_weight.data(), count, err);
         };
         auto get_weight = [&](const std::string& name, size_t count) -> bool {
             return get_weight_to(name, count, weight);
@@ -315,8 +343,8 @@ public:
                 !ops.linear(v, norm, weight, N, H, H, false, err)) return op_failed();
             if (!ops.rotate(q, cos, sin, N, heads, hd, err) ||
                 !ops.rotate(k, cos, sin, N, heads, hd, err)) return op_failed();
-            for (int row0 = 0; row0 < N; row0 += attention_block_) {
-                const int nr = std::min(attention_block_, N - row0);
+            for (int row0 = 0; row0 < N; row0 += attention_block) {
+                const int nr = std::min(attention_block, N - row0);
                 if (!ops.attention(norm, q, k, v, row0, nr, N, heads, hd, scores, err)) return op_failed();
             }
             if (!get_weight(L + "attention.wo.weight", h * h) ||
@@ -327,8 +355,8 @@ public:
             if (!get_weight_to(L + "feed_forward.w1.weight", f * h, ffn_w1) ||
                 !get_weight_to(L + "feed_forward.w3.weight", f * h, ffn_w3) ||
                 !get_weight_to(L + "feed_forward.w2.weight", h * f, ffn_w2)) return op_failed();
-            for (int row0 = 0; row0 < N; row0 += ffn_block_) {
-                const int nr = std::min(ffn_block_, N - row0);
+            for (int row0 = 0; row0 < N; row0 += ffn_block) {
+                const int nr = std::min(ffn_block, N - row0);
                 if (!ops.linear(gate, norm + static_cast<size_t>(row0) * h, ffn_w1, nr, H, F, false, err)) return op_failed();
                 if (!ops.linear(up, norm + static_cast<size_t>(row0) * h, ffn_w3, nr, H, F, false, err)) return op_failed();
                 if (!ops.silu_mul(gate, up, static_cast<size_t>(nr) * f, err)) return op_failed();
@@ -392,52 +420,26 @@ public:
         }
     }
 
+    // Reads every weight once and drops it: afterwards the file is in Windows' cache and the first picture need not wait for the disk.
+    void read_ahead(const std::atomic<bool>& stop) const {
+        std::vector<uint16_t> piece(vision_detail::largest_weight(cfg_));
+        std::string err;
+        for (const auto& spec : vision_detail::tensor_specs(cfg_)) {
+            const TensorLoc* loc = st_.find(spec.first);
+            if (stop.load() || !loc || !st_.read_into(*loc, piece.data(), vision_detail::elements(spec.second) * sizeof(uint16_t), err)) return;
+        }
+    }
+
 private:
     friend class NcEngine;
     void close() {
         opened_ = false;
-        weights_loaded_ = false;
-        weights_.clear();
         st_.close();
-    }
-
-    bool ensure_weights(std::string& err) {
-        if (weights_loaded_) return true;
-        std::unordered_map<std::string, std::vector<uint16_t>> next;
-        for (const auto& spec : vision_detail::tensor_specs(cfg_)) {
-            const TensorLoc* loc = st_.find(spec.first);
-            if (!loc) {
-                err = "missing tensor: " + spec.first;
-                return false;
-            }
-            if (loc->dtype != "BF16") {
-                err = spec.first + ": dtype changed after open: " + loc->dtype;
-                return false;
-            }
-            const size_t count = vision_detail::elements(spec.second);
-            if (count == std::numeric_limits<size_t>::max() ||
-                count > std::numeric_limits<size_t>::max() / sizeof(uint16_t)) {
-                err = spec.first + ": element count overflow";
-                return false;
-            }
-            std::vector<uint16_t> data(count);
-            if (!st_.read_into(*loc, data.data(), count * sizeof(uint16_t), err)) {
-                err = spec.first + ": " + err;
-                return false;
-            }
-            next.emplace(spec.first, std::move(data));
-        }
-        weights_.swap(next);
-        weights_loaded_ = true;
-        err.clear();
-        return true;
     }
 
     NcVisionConfig cfg_;
     SafetensorsDir st_;
-    std::unordered_map<std::string, std::vector<uint16_t>> weights_;
     bool opened_ = false;
-    bool weights_loaded_ = false;
     int attention_block_ = vision_detail::kAttentionBlock;
     int ffn_block_ = vision_detail::kFfnBlock;
 };

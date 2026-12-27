@@ -24,6 +24,9 @@ public:
     NcVisionHostOps(const NcVisionHostOps&) = delete;
     NcVisionHostOps& operator=(const NcVisionHostOps&) = delete;
 
+    size_t room() const override { return limit - std::min(limit, allocated_floats_); }
+    size_t limit = std::numeric_limits<size_t>::max();   // floats alloc may hand out
+
     float* alloc(size_t floats, std::string& err) override {
         if (floats == 0) {
             err = "zero-sized vision allocation";
@@ -60,7 +63,7 @@ public:
         return upload(dst, src, n, err);
     }
 
-    bool weight(float* dst, const uint16_t* bf16, size_t n, std::string& err) override {
+    bool weight(float* dst, float*, const uint16_t* bf16, size_t n, std::string& err) override {
         if ((!dst && n) || (!bf16 && n)) {
             err = "null host vision weight";
             return false;

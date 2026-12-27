@@ -853,6 +853,15 @@ struct NcEngine::Impl {
     NcGgufDir gguf;
     NcGgufDir mtp_gguf;
     NcVisionEncoder vision;
+    struct ReadAhead {   // brings the vision weights into the file cache after the load
+        std::atomic<bool> stop{false};
+        std::thread thread;
+        void end() {
+            stop.store(true);
+            if (thread.joinable()) thread.join();
+        }
+        ~ReadAhead() { end(); }
+    } vision_read_ahead;
     bool is_gguf = false;
     bool tile_gguf = false;                // GGUF weights go through the matrix cores (nc_tile_kernels.cu), not through the int8 K-quant kernels
     int  tile_linear_count = 0;
@@ -4411,6 +4420,7 @@ void NcEngine::unload() {
     impl_->st.close();
     impl_->gguf.close();
     impl_->mtp_gguf.close();
+    impl_->vision_read_ahead.end();
     impl_->vision.close();
     image_cache_.clear();
     impl_->is_gguf = false;
@@ -4552,6 +4562,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         NC_CUDA_CHECK(cudaStreamCreateWithFlags(&g.copy_stream, cudaStreamNonBlocking));
         if (cublasCreate(&g.cublas) != CUBLAS_STATUS_SUCCESS) { err = "cublasCreate failed"; return false; }
         cublasSetMathMode(g.cublas, CUBLAS_DEFAULT_MATH);
+        if (i == 0 && !opts.vision_dir.empty()) {
+            NcVmmRange tmp;   // gives its memory back, which cudaFree does not on AMD under Windows
+            if (tmp.reserve(g.dev_id, kNcVisionWarmBytes) && tmp.map_range(0, tmp.chunks(), [&]() { return nc_vmm_chunk_new(g.dev_id, tmp.granularity()); }) &&
+                !nc_warm_vision_blas({tmp.base(), kNcVisionWarmBytes, g.stream, g.cublas}, err)) return false;
+        }
         // h_promo_ring is allocated after MoE layer metadata is loaded (to match max per-layer m.eb.total())
     }
 
@@ -5300,6 +5315,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         int stage_slots = 0;
         // tiled experts never run on the CPU: decode windows need the area even where the cache misses few experts
         const int stage_floor = impl_->tile_gguf ? GpuCtx::MIN_WINDOW_STAGE : 0;
+        // pictures are encoded in the staging area
+        size_t vision_b = 0;
+        if (gi == 0 && !opts.vision_dir.empty()) {
+            NcVisionConfig vc;
+            if (!nc_read_vision_config(opts.vision_dir, vc, err)) return false;
+            vision_b = nc_vision_lease_bytes(vc);
+        }
         // the most experts a layer can lack: those the cache does not hold and, for tiled ones (no other place to run), a promotion batch in flight
         auto can_miss = [&](int fewest) {
             return std::min(cfg_.num_experts, cfg_.num_experts - fewest + (impl_->tile_gguf ? MoeLayerWeights::MAX_PROMO_BATCH : 0));
@@ -5314,7 +5336,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                     if (want <= stage_slots) break;
                     stage_slots = want;
                 }
-                stage_slots = std::max(stage_slots, stage_floor);
+                stage_slots = std::max({stage_slots, stage_floor, (int)((vision_b + stage_slot_b - 1) / stage_slot_b)});
                 // at most what the guard below lets through (under half of the expert share), so a tight card gets a
                 // smaller staging area instead of none
                 stage_slots = std::min(stage_slots, (int)((avail_b / 2 > 0 ? avail_b / 2 - 1 : 0) / stage_slot_b));
@@ -5355,7 +5377,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
         if (stage_slots > 0) {
             // no layer misses more experts than the cache does not hold (at its fewest: the elastic floor)
-            stage_slots = std::min(stage_slots, std::max(stage_floor, can_miss(fewest_slots(slots_per_layer))));
+            stage_slots = std::min(stage_slots, std::max({stage_floor, can_miss(fewest_slots(slots_per_layer)), (int)((vision_b + stage_slot_b - 1) / stage_slot_b)}));
             if (stage_slots > 0) {
                 g.d_stage_pool = g.dev_alloc<uint8_t>((size_t)stage_slots * stage_slot_b, err);
                 if (!g.d_stage_pool) return false;
@@ -5526,6 +5548,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                   ") != model dim (" + std::to_string(cfg_.dim) + ")";
             return false;
         }
+    }
+    if (impl_->vision.is_open()) {
+        impl_->vision_read_ahead.stop.store(false);
+        impl_->vision_read_ahead.thread = std::thread([this] { impl_->vision.read_ahead(impl_->vision_read_ahead.stop); });
     }
     reset_state();
 
@@ -6685,7 +6711,12 @@ bool NcEngine::image_rows(const std::vector<uint8_t>& file, uint64_t hash, NcGri
         return false;
     }
     if (!wait_idle(err)) return false;
-    auto ops = nc_make_gpu_vision_ops(opts_.gpu_ids.empty() ? 0 : opts_.gpu_ids[0], err);
+    // the staging area is idle between forwards; what decode windows left in it is overwritten
+    auto& g = impl_->gpus[0];
+    NcVisionLease lease;
+    if (g.d_stage_pool) lease = {g.d_stage_pool, (size_t)g.stage_slots * g.stage_slot_bytes, g.stream, g.cublas};
+    g.clear_stage_cache();
+    auto ops = nc_make_gpu_vision_ops(g.dev_id, err, lease);
     if (!ops) return false;
     std::vector<uint16_t> encoded;
     if (!impl_->vision.encode(chw, grid, *ops, encoded, err)) return false;

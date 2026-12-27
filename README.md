@@ -22,10 +22,10 @@
 >
 > | Pictures (2026-12-27, encoder from the official BF16 weights, on the card) | |
 > | --- | --- |
-> | A 1920x1080 screenshot (1705 image tokens) | 3.8 s; the first picture after a start 16-20 s (3.3 GB of weights from the disk) |
+> | A 1920x1080 screenshot (1705 image tokens) | about 5 s, the first one after a start too; 1540x1540 11-13 s |
 > | The same picture on later turns | not encoded or read again: the answer starts after 0.1-0.2 s, also behind 124K tokens |
 > | Against a float32 reference written from Mistral's code | within the rounding of the BF16 output (worst token cosine 0.999998) |
-> | Text | as fast as without vision; no card memory is held while no picture is encoded |
+> | Text and memory | text as fast as without vision; card memory stays level (+0 MB after 18 pictures in one conversation), RAM too |
 >
 > | Quality of the released weights | |
 > | --- | --- |

@@ -274,6 +274,20 @@ static void test_golden(const fs::path& golden) {
                    small_ops.allocated_floats() == nc_vision_buffer_floats_blocks(enc.config(), N, 4, 5), err);
             enc.set_blocks(vision_detail::kAttentionBlock, vision_detail::kFfnBlock);
         }
+        if (name == "exact_half") {   // borrowed memory of a fixed size: smaller blocks, the same rows; too little of it is an error
+            enc.set_blocks(1024, 1024);
+            const size_t least = vision_detail::buffer_floats(enc.config(), N, vision_detail::kSmallestBlock, vision_detail::kSmallestBlock);
+            for (const size_t limit : {nc_vision_buffer_floats(enc.config(), N) - 1, least, least - 1}) {
+                NcVisionHostOps tight;
+                tight.limit = limit;
+                std::vector<uint16_t> rows16;
+                std::vector<float> rows32;
+                const bool ran = enc.encode(chw, grid, tight, rows16, err, &rows32);
+                if (limit >= least) result("borrowed memory " + std::to_string(limit), ran && tight.allocated_floats() <= limit && relative_error(rows32, fp32) <= 3e-5, err);
+                else result("too little borrowed memory", !ran && err.find("card memory") != std::string::npos, err);
+            }
+            enc.set_blocks(vision_detail::kAttentionBlock, vision_detail::kFfnBlock);
+        }
     }
     const uint8_t garbage[] = {1, 2, 3, 4};
     std::vector<uint8_t> rgb;
